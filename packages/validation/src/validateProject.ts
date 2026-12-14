@@ -2,6 +2,8 @@ import { textAnimatorPaintErrors } from '@ograf-editor/scene-model';
 import { clockDataSetting, clockSettingsWithData } from '@ograf-editor/scene-model';
 import {
   isNodosTypeName,
+  isOutputLayer,
+  OUTPUT_LAYER_ERROR,
   isGradientPaint,
   dataConnectionErrors,
   MAX_DATA_CONNECTIONS,
@@ -266,6 +268,21 @@ function validateAsset(asset: Asset, owner: string, errors: string[]): void {
     errors.push(
       `${owner} font asset "${asset.name}" weight must be a CSS weight such as 400 or a range such as 100 900.`,
     );
+}
+
+function validateLayerImageSequenceTiming(layer: Layer, owner: string, errors: string[]): void {
+  const sourceKeys = layer.animationTracks.sourceFrame ?? [];
+  if (layer.element.type === 'image-sequence') {
+    const { startFrame } = layer.element;
+    if (startFrame !== undefined && (!Number.isSafeInteger(startFrame) || startFrame < 0))
+      errors.push(`${owner}: Sequence Start must be a non-negative integer frame.`);
+    if (sourceKeys.some((key) => !Number.isSafeInteger(key.value) || key.value < 1))
+      errors.push(`${owner}: Source Frame key values must be positive integers.`);
+  } else if (sourceKeys.length) {
+    errors.push(`${owner}: Source Frame keys require an image sequence.`);
+  }
+  if (layer.loop?.tracks.sourceFrame !== undefined)
+    errors.push(`${owner}: Source Frame keys must be on the main timeline.`);
 }
 
 function duplicates(values: string[]): string[] {
@@ -920,6 +937,7 @@ function validateComposition(composition: Composition, errors: string[], warning
     for (const layer of component.layers) {
       const owner = `${prefix}: component "${component.name}" layer "${layer.name}"`;
       validateComponentLink(layer, owner, errors);
+      validateLayerImageSequenceTiming(layer, owner, errors);
       for (const problem of typographyBindingErrors(layer, typographyCatalog))
         errors.push(`${owner}: ${problem}`);
       for (const problem of layerLightingErrors(layer, canonicalPatterns))
@@ -1183,6 +1201,7 @@ function validateComposition(composition: Composition, errors: string[], warning
         `${prefix}: layer "${layer.name}" cannot animate text stroke width on a ${layer.element.type} element.`,
       );
     }
+    validateLayerImageSequenceTiming(layer, `${prefix}: layer "${layer.name}"`, errors);
     for (const property of getLayerAnimatableProperties(layer)) {
       const propertyKeys = tracks[property] ?? [];
       const stopIndex = gradientStopIndexForProperty(property);
@@ -1196,6 +1215,7 @@ function validateComposition(composition: Composition, errors: string[], warning
       }
       if (
         propertyKeys.length === 0 &&
+        property !== 'sourceFrame' &&
         !parseShaderAnimationProperty(property) &&
         !parseModifierProperty(property)
       ) {
@@ -2574,6 +2594,8 @@ export function validateProject(project: Project): ProjectValidationResult {
     for (const id of duplicates(shaderIds)) errors.push(`Duplicate shader resource id "${id}".`);
   }
   if (!project.id.trim()) errors.push('Project id is required.');
+  if (project.outputLayer !== undefined && !isOutputLayer(project.outputLayer))
+    errors.push(OUTPUT_LAYER_ERROR);
   if (!project.name.trim()) errors.push('Project name is required.');
   if (!project.supportsRealTime && !project.supportsNonRealTime) {
     errors.push('Project must support real-time, non-real-time, or both render modes.');

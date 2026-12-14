@@ -2,6 +2,8 @@
 // Hand-authored from the spec as understood at the time of writing — not generated from the live
 // JSON Schema. Vendor-extension (`v_`-prefixed) fields used by Studio are explicitly typed.
 
+import type { OGrafDiscovery } from './discovery';
+
 export type RenderType = 'realtime' | 'non-realtime';
 
 export interface RenderCharacteristics {
@@ -160,6 +162,10 @@ export interface ManifestAuthoringPrompts {
 
 /** The shape of a `*.ograf.json` manifest file. */
 export interface OGrafManifest {
+  /** Host output layer: a signed JavaScript safe integer. Missing values resolve to 0. */
+  v_layer?: number;
+  /** Static export classification and public package catalog, available without importing main. */
+  v_ografDiscovery?: OGrafDiscovery;
   $schema: string;
   id: string;
   name: string;
@@ -186,5 +192,47 @@ export interface OGrafManifest {
 export const OGRAF_MANIFEST_SCHEMA_URL =
   'https://ograf.ebu.io/v1/specification/json-schemas/graphics/schema.json';
 
+/** Private Studio preview transport. Coordinates are fractions of the visible graphic. */
+export interface SharedGraphicPointerPosition {
+  x: number;
+  y: number;
+}
+
+export interface SharedGraphicPointerTarget {
+  layerId: string;
+  slotId?: string;
+  stateId?: string;
+  sharedKey?: string;
+}
+
+export type SharedGraphicPointerEdge = {
+  type:
+    | 'pointer-enter'
+    | 'pointer-exit'
+    | 'pointer-down'
+    | 'pointer-up'
+    | 'pointer-cancel'
+    | 'click'
+    | 'double-click';
+  target: SharedGraphicPointerTarget;
+  position?: SharedGraphicPointerPosition;
+  relatedLayerId?: string;
+};
+
+export type SharedGraphicInput =
+  | { type: 'pointer-move'; position: SharedGraphicPointerPosition }
+  | { type: 'pointer-leave' }
+  | SharedGraphicPointerEdge
+  | {
+      type: 'key-down' | 'key-up';
+      key: string;
+      ctrlKey?: boolean;
+      altKey?: boolean;
+      shiftKey?: boolean;
+      metaKey?: boolean;
+      repeat?: boolean;
+    };
+
 export * from './descriptor';
 export * from './transitionLogicDescriptor';
+export * from './discovery';

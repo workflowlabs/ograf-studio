@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { current, isDraft, produce } from 'immer';
 import {
   normalizeCanvasCrop,
+  requireOutputLayer,
   validateLogicFunctionDefinitions,
   assertLogicFunctionReferenceRemovable,
   type LogicFunctionDefinition,
@@ -20,6 +21,7 @@ import {
 } from '@ograf-editor/scene-model';
 import { immer } from 'zustand/middleware/immer';
 import { useProjectSetStore } from './projectSetStore';
+import { templateBrandKit } from './projectSet';
 import { onAirFrame } from './onAirFrame';
 import {
   compactFreshRecipeTiming,
@@ -159,6 +161,9 @@ import {
   getLayerEffectsAtFrame,
   getPaintAtFrame,
   getLayerPropertyValueAtFrame,
+  imageSequenceFrameIndex,
+  clampImageSequenceSourceFrame,
+  sampleImageSequenceSourceFrame,
   isLayerPropertyAnimated,
   resetLayerPropertyAnimation as resetPropertyAnimation,
   syncResetShaderParameterDefault,
@@ -250,12 +255,12 @@ import {
   type TextElement,
   type TickerElement,
   normalizeTicker,
+  resizeConstrainedLayer,
   tickerErrors,
 } from '@ograf-editor/scene-model';
 import {
   alignedPatches,
   distributedPatches,
-  resizeConstrainedTransform,
   type AlignmentMode,
   type DistributionMode,
 } from '../canvas/layoutGeometry';
@@ -376,6 +381,7 @@ interface ProjectActions {
         | 'supportsRealTime'
         | 'supportsNonRealTime'
         | 'thumbnailFrame'
+        | 'outputLayer'
       >
     >,
   ) => void;
@@ -479,6 +485,7 @@ interface ProjectActions {
     property: AnimatableLayerProperty,
     frame: number,
   ) => string;
+  setImageSequenceStartFrame: (layerId: string, frame: number) => void;
   enableLayerPropertyAnimation: (
     layerId: string,
     property: AnimatableLayerProperty,
@@ -1096,30 +1103,6 @@ function timelineKeyDeltaBounds(
   return { min, max };
 }
 
-function writeLayerTransformAtFrame(
-  composition: Composition,
-  layer: Layer,
-  frame: number,
-  patch: Partial<LayerTransform>,
-): void {
-  const roundedFrame = Math.max(0, Math.min(getTotalFrames(composition), Math.round(frame)));
-  let keyframe = findLayerKeyframeAtFrame(layer, roundedFrame);
-  const easing = keyframe?.easing ?? 'linear';
-  if (!keyframe) {
-    keyframe = createLayerKeyframe(roundedFrame, getLayerTransformAtFrame(layer, roundedFrame));
-    layer.keyframes.push(keyframe);
-    layer.keyframes = sortLayerKeyframes(layer.keyframes);
-  }
-  const normalizedPatch = normalizeAuthoredTransformPatch(patch);
-  for (const [property, value] of Object.entries(normalizedPatch) as [
-    keyof LayerTransform,
-    number,
-  ][]) {
-    upsertPropertyKeyframe(layer, property, roundedFrame, value, easing);
-  }
-  keyframe.transform = getLayerTransformAtFrame(layer, roundedFrame);
-}
-
 /** Auto enables a new property; an existing track always follows playhead edits. */
 function shouldKeyPropertyEdit(layer: Layer, property: AnimatableLayerProperty): boolean {
   return (
@@ -1211,6 +1194,8 @@ function normalizeOffsetProperty(
   property: AnimatableLayerProperty,
   value: number,
 ): number {
+  if (property === 'sourceFrame' && layer.element.type === 'image-sequence')
+    return clampImageSequenceSourceFrame(layer.element, value);
   if (parseShaderAnimationProperty(property))
     return clampShaderAnimationValue(layer.element, property, value);
   if (['x', 'y', 'width', 'height'].includes(property))
@@ -1354,50 +1339,7 @@ export function resizeConstrainedLayers(
   newSize: { width: number; height: number },
 ): void {
   if (oldSize.width === newSize.width && oldSize.height === newSize.height) return;
-  for (const layer of composition.layers) {
-    const tracks = getResolvedLayerAnimationTracks(layer);
-    const frames = new Set(layer.keyframes.map((keyframe) => keyframe.frame));
-    for (const property of ['x', 'y', 'width', 'height'] as const) {
-      for (const keyframe of tracks[property] ?? []) frames.add(keyframe.frame);
-    }
-    // Resolve every source pose before writing any destination key. Otherwise a newly written
-    // early key can change interpolation at a later frame and make responsive resizing depend on
-    // iteration order.
-    const resizedFrames = [...frames]
-      .sort((a, b) => a - b)
-      .map((frame) => ({
-        frame,
-        resized: resizeConstrainedTransform(
-          getLayerTransformAtFrame(layer, frame),
-          layer.constraints,
-          oldSize,
-          newSize,
-        ),
-      }));
-    const staticProperties = new Set(
-      (['x', 'y', 'width', 'height'] as const).filter(
-        (property) =>
-          layer.animationTrackMode === 'independent' &&
-          !isLayerPropertyAnimated(layer, property) &&
-          resizedFrames.every(
-            ({ resized }) => resized[property] === resizedFrames[0]?.resized[property],
-          ),
-      ),
-    );
-    for (const { frame, resized } of resizedFrames) {
-      const patch = {
-        x: resized.x,
-        y: resized.y,
-        width: resized.width,
-        height: resized.height,
-      };
-      for (const property of staticProperties) {
-        offsetLayerTransform(layer, frame, { [property]: resized[property] });
-        delete (patch as Partial<typeof patch>)[property];
-      }
-      if (Object.keys(patch).length) writeLayerTransformAtFrame(composition, layer, frame, patch);
-    }
-  }
+  for (const layer of composition.layers) resizeConstrainedLayer(layer, oldSize, newSize);
 }
 
 function descendantLayers(composition: Composition, parentId: string): Layer[] {
@@ -2150,11 +2092,16 @@ export const useProjectStore = create<ProjectStore>()(
         useTimelineStore.getState().setCurrentFrame(onAirFrame(composition));
       },
 
-      setProjectMeta: (patch) =>
+      setProjectMeta: (patch) => {
+        const normalized =
+          patch.outputLayer === undefined
+            ? patch
+            : { ...patch, outputLayer: requireOutputLayer(patch.outputLayer) };
         set((state) => {
-          Object.assign(state.project, patch);
+          Object.assign(state.project, normalized);
           enforceMediaRuntimeProfile(state.project);
-        }),
+        });
+      },
 
       setCompositionCrop: (crop) =>
         set((state) => {
@@ -3009,14 +2956,13 @@ export const useProjectStore = create<ProjectStore>()(
           materializeAnimationTracks(layer);
           for (const property of Object.keys(layer.animationTracks) as AnimatableLayerProperty[]) {
             const track = layer.animationTracks[property] ?? [];
-            if (track.length > 1 || parseShaderAnimationProperty(property)) {
+            const trackOnly =
+              property === 'sourceFrame' || Boolean(parseShaderAnimationProperty(property));
+            if (track.length > 1 || trackOnly) {
               layer.animationTracks[property] = track.filter(
                 (keyframe) => keyframe.frame !== removed.frame,
               );
-              if (
-                parseShaderAnimationProperty(property) &&
-                layer.animationTracks[property]?.length === 0
-              )
+              if (trackOnly && layer.animationTracks[property]?.length === 0)
                 delete layer.animationTracks[property];
             }
           }
@@ -3047,6 +2993,8 @@ export const useProjectStore = create<ProjectStore>()(
           const composition = getActiveComposition(state.project, state.activeCompositionId);
           const layer = composition.layers.find((candidate) => candidate.id === layerId);
           if (!layer || layer.isLocked) throw new Error(`Layer is missing or locked: ${layerId}`);
+          if (property === 'sourceFrame' && layer.element.type !== 'image-sequence')
+            throw new Error('Source Frame can be keyed only on an image sequence.');
           if (
             parseShaderAnimationProperty(property) &&
             !shaderAnimationPropertySpec(layer.element, property)
@@ -3063,13 +3011,34 @@ export const useProjectStore = create<ProjectStore>()(
               layer,
               property,
               roundedFrame,
-              getLayerPropertyValueAtFrame(layer, property, roundedFrame),
+              property === 'sourceFrame' && layer.element.type === 'image-sequence'
+                ? imageSequenceFrameIndex(
+                    layer.element,
+                    (roundedFrame * 1000) / composition.frameRate,
+                    composition.frameRate,
+                    sampleImageSequenceSourceFrame(layer.animationTracks.sourceFrame, roundedFrame),
+                  ) + 1
+                : getLayerPropertyValueAtFrame(layer, property, roundedFrame),
             );
           syncAggregateKeyframe(layer, roundedFrame, created.easing);
           createdId = created.id;
         });
         return createdId;
       },
+
+      setImageSequenceStartFrame: (layerId, frame) =>
+        designerEdit(layerId, ['startFrame'], (_state, composition, [layer]) => {
+          if (
+            layer?.element.type !== 'image-sequence' ||
+            layer.animationTracks.sourceFrame?.length ||
+            !Number.isFinite(frame)
+          )
+            return false;
+          const startFrame = Math.max(0, Math.min(getTotalFrames(composition), Math.round(frame)));
+          if (startFrame === (layer.element.startFrame ?? 0)) return false;
+          if (startFrame === 0) delete layer.element.startFrame;
+          else layer.element.startFrame = startFrame;
+        }),
 
       enableLayerPropertyAnimation: (layerId, property, frame) =>
         get().addLayerPropertyKeyframe(layerId, property, frame),
@@ -3342,7 +3311,7 @@ export const useProjectStore = create<ProjectStore>()(
         set((state) => {
           const composition = getActiveComposition(state.project, state.activeCompositionId);
           const layer = composition.layers.find((candidate) => candidate.id === layerId);
-          if (!layer || layer.isLocked || !layer.loop) return;
+          if (!layer || layer.isLocked || !layer.loop || property === 'sourceFrame') return;
           const shaderSpec = shaderAnimationPropertySpec(layer.element, property);
           if (parseShaderAnimationProperty(property) && !shaderSpec) return;
           const normalized = sortLayerPropertyKeyframes(
@@ -5276,6 +5245,12 @@ export const useProjectStore = create<ProjectStore>()(
       },
 
       updateDesignToken: (tokenId, patch) => {
+        const session = useProjectSetStore.getState();
+        const projectSet = session.projectSet;
+        const member = projectSet?.templates.find((item) => item.id === session.activeTemplateId);
+        const shared = templateBrandKit(projectSet, member)?.tokens.some(
+          (token) => token.id === tokenId,
+        );
         set((state) => {
           const composition = getActiveComposition(state.project, state.activeCompositionId);
           const token = composition.designSystem.tokens.find(
@@ -5289,11 +5264,7 @@ export const useProjectStore = create<ProjectStore>()(
           next.value = normalizeDesignTokenValue(next.type, next.value);
           Object.assign(token, next);
           syncDesignToken(composition, token.id);
-          if (
-            useProjectSetStore
-              .getState()
-              .projectSet?.brandKit?.tokens.some((item) => item.id === tokenId)
-          ) {
+          if (shared) {
             for (const other of state.project.compositions) {
               if (other.id === composition.id) continue;
               const linked = other.designSystem.tokens.find((item) => item.id === tokenId);
@@ -5304,14 +5275,12 @@ export const useProjectStore = create<ProjectStore>()(
             }
           }
         });
-        const session = useProjectSetStore.getState();
-        if (
-          patch.value !== undefined &&
-          session.projectSet?.brandKit?.tokens.some((item) => item.id === tokenId)
-        ) {
+        if (patch.value !== undefined && projectSet && shared) {
+          const latestSet = useProjectSetStore.getState().projectSet;
+          if (!latestSet || latestSet.id !== projectSet.id) return;
           session.setProjectSet({
-            ...session.projectSet,
-            templates: session.projectSet.templates.map((template) =>
+            ...latestSet,
+            templates: latestSet.templates.map((template) =>
               template.id === session.activeTemplateId
                 ? {
                     ...template,
@@ -5327,11 +5296,9 @@ export const useProjectStore = create<ProjectStore>()(
 
       removeDesignToken: (tokenId) =>
         set((state) => {
-          if (
-            useProjectSetStore
-              .getState()
-              .projectSet?.brandKit?.tokens.some((token) => token.id === tokenId)
-          )
+          const { projectSet, activeTemplateId } = useProjectSetStore.getState();
+          const member = projectSet?.templates.find((item) => item.id === activeTemplateId);
+          if (templateBrandKit(projectSet, member)?.tokens.some((token) => token.id === tokenId))
             return;
           const composition = getActiveComposition(state.project, state.activeCompositionId);
           if (

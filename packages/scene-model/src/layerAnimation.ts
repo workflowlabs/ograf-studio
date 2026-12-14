@@ -82,6 +82,7 @@ export const ANIMATABLE_LAYER_PROPERTIES: readonly AnimatableLayerProperty[] = [
   'strokeWidth',
   ...EFFECT_ANIMATION_PROPERTIES,
   'motionPathProgress',
+  'sourceFrame',
   ...REVEAL_ANIMATION_PROPERTIES,
 ];
 
@@ -101,6 +102,7 @@ export const ANIMATABLE_PROPERTY_LABELS: Record<string, string> = {
   dropShadowOffsetY: 'Shadow Y',
   dropShadowBlur: 'Shadow Softness',
   motionPathProgress: 'Motion Path Progress',
+  sourceFrame: 'Source Frame',
   scale: 'Scale',
   clipLeft: 'Wipe Left',
   clipRight: 'Wipe Right',
@@ -143,6 +145,7 @@ export function isAnimatableLayerPropertyApplicable(
   property: AnimatableLayerProperty,
 ): boolean {
   if (property === 'motionPathProgress') return Boolean(layer.motionPath);
+  if (property === 'sourceFrame') return layer.element.type === 'image-sequence';
   if (parseModifierProperty(property)) return modifierParameterSpec(layer, property) !== undefined;
   if (parseShaderAnimationProperty(property))
     return shaderAnimationPropertySpec(layer.element, property) !== undefined;
@@ -377,13 +380,17 @@ export function sortLayerKeyframes(keyframes: LayerKeyframe[]): LayerKeyframe[] 
   return [...keyframes].sort((a, b) => a.frame - b.frame || a.id.localeCompare(b.id));
 }
 
+const comparePropertyKeyframes = (a: LayerPropertyKeyframe, b: LayerPropertyKeyframe) =>
+  a.frame - b.frame || a.id.localeCompare(b.id);
+
 export function sortLayerPropertyKeyframes(
-  keyframes: LayerPropertyKeyframe[],
+  keyframes: readonly LayerPropertyKeyframe[],
 ): LayerPropertyKeyframe[] {
-  return [...keyframes].sort((a, b) => a.frame - b.frame || a.id.localeCompare(b.id));
+  return [...keyframes].sort(comparePropertyKeyframes);
 }
 
 function staticPropertyValue(layer: Layer, property: AnimatableLayerProperty): number {
+  if (property === 'sourceFrame') return 1;
   if (property === 'motionPathProgress') return layer.motionPath?.progress ?? 0;
   if (parseModifierProperty(property)) {
     const value = modifierParameterValue(layer, property);
@@ -454,7 +461,7 @@ export function getResolvedLayerAnimationTracks(layer: Layer): LayerAnimationTra
       tracks[property] = sortLayerPropertyKeyframes(existing);
       continue;
     }
-    if (parseShaderAnimationProperty(property)) continue;
+    if (property === 'sourceFrame' || parseShaderAnimationProperty(property)) continue;
     if (
       layer.animationTrackMode !== 'independent' &&
       TRANSFORM_ANIMATION_PROPERTIES.includes(property as keyof LayerTransform)
@@ -511,13 +518,21 @@ export function getLayerPropertyValueAtFrame(
 }
 
 export function getTrackValueAtFrame(
-  keyframes: LayerPropertyKeyframe[],
+  keyframes: readonly LayerPropertyKeyframe[],
   frame: number,
   fallback: number,
 ): number {
-  const sorted = sortLayerPropertyKeyframes(keyframes);
-  const first = sorted[0];
-  if (!first) return fallback;
+  if (keyframes.length < 2) return keyframes[0]?.value ?? fallback;
+  // Compiled tracks normally arrive in order. Check the current contents instead of caching
+  // by array identity: some callers edit keys in place without changing the track's length.
+  let sorted = keyframes;
+  for (let index = 1; index < keyframes.length; index++) {
+    if (comparePropertyKeyframes(keyframes[index - 1]!, keyframes[index]!) > 0) {
+      sorted = sortLayerPropertyKeyframes(keyframes);
+      break;
+    }
+  }
+  const first = sorted[0]!;
   if (frame <= first.frame) return first.value;
   const last = sorted.at(-1)!;
   if (frame >= last.frame) return last.value;

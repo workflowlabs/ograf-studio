@@ -61,12 +61,16 @@ export interface CompiledLayerVisualState {
   motionBlur?: MotionBlurSample;
 }
 
-/** Resolves a layer loop's active composition-frame window from compiled lifecycle metadata. */
+/**
+ * Resolves a layer loop's active composition-frame window from compiled lifecycle metadata.
+ * `heldFrames` is the time spent waiting on Steps since the loop started; a caller that holds on
+ * several Steps passes a function of the frame at which the loop was activated.
+ */
 export function compiledLoopElapsedFrames(
   descriptor: CompiledGraphicDescriptor,
   layer: CompiledLayer,
   baseFrame: number,
-  heldFrames = 0,
+  heldFrames: number | ((activationFrame: number) => number) = 0,
 ): number | undefined {
   const activation =
     layer.element.type === 'pattern' || layer.lighting
@@ -87,7 +91,8 @@ export function compiledLoopElapsedFrames(
       ? orderedLifecycle.find((keyframe) => keyframe.frame > activationKeyframe.frame)
       : orderedLifecycle.find((keyframe) => keyframe.role === 'end');
   if (nextBoundary && baseFrame >= nextBoundary.frame) return undefined;
-  return Math.max(0, baseFrame - activationKeyframe.frame + Math.max(0, heldFrames));
+  const held = typeof heldFrames === 'function' ? heldFrames(activationKeyframe.frame) : heldFrames;
+  return Math.max(0, baseFrame - activationKeyframe.frame + Math.max(0, held));
 }
 
 function incomingProgress(
@@ -172,13 +177,22 @@ export function interpolateCompiledLayerVisualState(
   for (const property of paintProperties) {
     const shader = shaderAnimationPropertySpec(boundElement, property);
     const reveal = isRevealAnimationProperty(property);
-    if (!isGradientStopOffsetProperty(property) && property !== 'strokeWidth' && !shader && !reveal)
+    const sequenceFrame = property === 'sourceFrame' && boundElement.type === 'image-sequence';
+    if (
+      !isGradientStopOffsetProperty(property) &&
+      property !== 'strokeWidth' &&
+      !shader &&
+      !reveal &&
+      !sequenceFrame
+    )
       continue;
     const fallback = shader
       ? getShaderAnimationValue(boundElement, property)
       : reveal
         ? revealPropertyDefault(property)
-        : 0;
+        : sequenceFrame
+          ? 1
+          : 0;
     const from = source.paintTracks[property]?.[0]?.value ?? fallback;
     const to = target.paintTracks[property]?.[0]?.value ?? (shader ? fallback : from);
     const eased = incomingProgress(layer, property, targetFrame, clampedProgress);
@@ -311,12 +325,19 @@ export function sampleCompiledLayerVisualState(
       !isGradientStopOffsetProperty(property) &&
       property !== 'strokeWidth' &&
       property !== 'motionPathProgress' &&
+      !(property === 'sourceFrame' && boundElement.type === 'image-sequence') &&
       !isRevealAnimationProperty(property) &&
       !shader
     )
       continue;
     const timelineKeys = layer.animationTracks[property] ?? [];
     const loopKeys = loop?.tracks[property] ?? [];
+    if (
+      property === 'sourceFrame' &&
+      !timelineKeys.length &&
+      (localFrame === undefined || !loopKeys.length)
+    )
+      continue;
     if (shader) {
       if (!timelineKeys.length && (localFrame === undefined || !loopKeys.length)) continue;
       const baseValue = getShaderTrackValueAtFrame(boundElement, property, timelineKeys, baseFrame);
@@ -336,7 +357,9 @@ export function sampleCompiledLayerVisualState(
           ? (layer.motionPath?.progress ?? 0)
           : isRevealAnimationProperty(property)
             ? revealPropertyDefault(property)
-            : 0;
+            : property === 'sourceFrame'
+              ? 1
+              : 0;
     const baseValue = getTrackValueAtFrame(
       layer.animationTracks[property] ?? [],
       baseFrame,
@@ -510,17 +533,23 @@ export function applyCompiledLayerVisualState(
   const opacity = String(transform.opacity);
   const origin = `${transform.transformOriginX * 100}% ${transform.transformOriginY * 100}%`;
   const pose = `translate(${cssTransformNumber(transform.x)}px, ${cssTransformNumber(transform.y)}px) rotate(${cssTransformNumber(transform.rotation)}deg) scale(${cssTransformNumber(scale)})`;
+  const display =
+    state.isVisible === undefined ? element.style.display : state.isVisible ? '' : 'none';
+  const fitLayoutChanged =
+    element.style.width !== width ||
+    element.style.height !== height ||
+    element.style.display !== display;
   if (element.style.width !== width) element.style.width = width;
   if (element.style.height !== height) element.style.height = height;
   if (element.style.opacity !== opacity) element.style.opacity = opacity;
   if (element.style.transformOrigin !== origin) element.style.transformOrigin = origin;
   if (element.style.transform !== pose) element.style.transform = pose;
-  if (state.isVisible !== undefined) element.style.display = state.isVisible ? '' : 'none';
+  if (element.style.display !== display) element.style.display = display;
   applyModifierTextFit(element, state.textFit);
   applyRevealClip(element, state.paintTracks, state.crop);
   applyLayerEffectsFilter(element, state.effects, elapsedMs);
   applyMotionBlur(element, state.motionBlur);
-  applyAnimatedPaint(element, state.paintTracks, state.paintFrame);
+  applyAnimatedPaint(element, state.paintTracks, state.paintFrame, fitLayoutChanged);
   if (state.patternFrame !== undefined) renderPatternAtElapsed(element, state.patternFrame);
 }
 

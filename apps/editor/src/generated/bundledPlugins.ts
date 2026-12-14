@@ -37,9 +37,9 @@ export const BUNDLED_STUDIO_PLUGINS = [
     kind: 'chart',
     version: '1.3.1',
     name: 'Chart.js renderer',
-    snapshotSha256: '07193901da452c9119e80288afdc8f93ca448052f072aec51ef3659c3f0c193c',
-    bundleSha256: 'c7a85595c9622f98c2f544ebee51db381debfde80b13a11f1a0c7bab002095bf',
-    filename: 'ograf.chartjs-1.3.1-c7a85595c962.ogsplugin.zip',
-    bytes: 113066,
+    snapshotSha256: '8480b662c74be77cab765ffcee6b929912100e256feec4e68e7e8ab0ff3bf5cd',
+    bundleSha256: '489d8d698a57773f37c6f85cfe558efe414f0d9d78872b406643c47211acf726',
+    filename: 'ograf.chartjs-1.3.1-489d8d698a57.ogsplugin.zip',
+    bytes: 113929,
   },
 ] as const;

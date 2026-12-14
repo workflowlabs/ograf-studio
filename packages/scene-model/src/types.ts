@@ -1,3 +1,5 @@
+import type { PixelTransformKey } from './authoredTransform';
+
 export interface LayerTransform {
   x: number;
   y: number;
@@ -597,19 +599,14 @@ export interface PatternElement {
   strokeWidth: number;
 }
 
-/**
- * A self-playing looped flipbook — unlike every other element type, this one animates on its own
- * independent of the Keyframe/Transition system (the invariant that "element content is not
- * keyframe-varying" still holds; the frame-advance is a self-contained loop, analogous to an
- * embedded looping video, not a keyframe-driven property change). `frames` stores resolved
- * `data:` URIs directly (same "no asset-id indirection" pattern as `ImageElement.src`), so the
- * runtime never needs to know assets exist.
- */
+/** A flipbook with automatic playback or an authored Source Frame track on its layer. */
 export interface ImageSequenceElement {
   type: 'image-sequence';
   frames: string[];
   fps: number;
   loop: boolean;
+  /** Delay automatic playback by this many composition frames. */
+  startFrame?: number;
   fit?: MediaPaintFit;
   crop?: SourceCrop;
   fill?: ShaderPaint | MediaPaint;
@@ -977,6 +974,19 @@ export interface LayerConstraints {
   horizontal: HorizontalConstraint;
   vertical: VerticalConstraint;
 }
+
+/** Original authored values retained when a resize rounds or clamps the baked geometry. */
+export type LayerResizeBasis = Partial<
+  Record<
+    PixelTransformKey,
+    {
+      constraint: HorizontalConstraint | VerticalConstraint;
+      canvasSize: number;
+      poses: Record<string, { canvasSize: number; value: number }>;
+      keys: Record<string, { canvasSize: number; value: number }>;
+    }
+  >
+>;
 
 export type AutoLayoutDirection = 'none' | 'horizontal' | 'vertical';
 export type AutoLayoutAlignment = 'start' | 'center' | 'end' | 'stretch';
@@ -1353,6 +1363,7 @@ export type AnimatableLayerProperty =
   | 'dropShadowOffsetY'
   | 'dropShadowBlur'
   | 'motionPathProgress'
+  | 'sourceFrame'
   | LayerRevealProperty
   | GradientStopOffsetProperty
   | ShaderAnimationProperty;
@@ -1522,6 +1533,8 @@ export interface Layer {
   mask: LayerMask | null;
   /** Rules applied when the composition dimensions change; results are baked into layer tracks. */
   constraints: LayerConstraints;
+  /** Authoring only. Keeps successive resizes independent of pixel quantization. */
+  resizeBasis?: LayerResizeBasis;
   /** Optional runtime flow for direct children; ordinary parent constraints remain independent. */
   autoLayout: LayerAutoLayout;
   updateTransition: LayerUpdateTransition;
@@ -2054,6 +2067,8 @@ export interface AuthoringPrompt {
 }
 
 export interface Project {
+  /** Standalone output routing metadata, exported as v_layer. Absent means layer 0. */
+  outputLayer?: number;
   /** User prompts in submission order, shared as project and export metadata. */
   authoringPrompts?: AuthoringPrompt[];
   /** Editor-only review, omitted when generating OGraf output. */

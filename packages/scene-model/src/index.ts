@@ -1,4 +1,5 @@
 export * from './types';
+export * from './outputLayer';
 export * from './crop';
 export * from './layerCrop';
 export * from './layerExportKey';
@@ -22,6 +23,7 @@ export * from './layerAnimation';
 export * from './propertyAnimationReset';
 export * from './loopAnimation';
 export * from './lottie';
+export * from './imageSequence';
 export * from './shader';
 export * from './shaderAnimation';
 export * from './shaderParameters';

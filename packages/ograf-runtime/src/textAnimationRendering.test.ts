@@ -3,6 +3,7 @@ import {
   createDefaultGradient,
   createShaderElement,
   createTextElement,
+  normalizeTextPropertyAnimator,
   sampleTextCountAnimation,
   sampleTextCountRoll,
   type TextAnimation,
@@ -39,23 +40,42 @@ class TextNode {
   textContent = '';
   ownerDocument = { createElement: () => new TextNode() };
   attributes: Record<string, string> = {};
+  private detach?: () => void;
+
+  get childNodes(): TextNode[] {
+    if (!this.textContent) return [...this.children];
+    const text = new TextNode();
+    text.textContent = this.textContent;
+    text.detach = () => {
+      this.textContent = '';
+    };
+    return [text, ...this.children];
+  }
 
   appendChild(child: TextNode) {
+    child.detach?.();
     this.children.push(child);
+    child.detach = () => {
+      this.children = this.children.filter((item) => item !== child);
+    };
     return child;
   }
 
-  append(value: string) {
-    this.textContent += value;
+  append(...values: Array<string | TextNode>) {
+    for (const value of values) {
+      if (typeof value === 'string') this.textContent += value;
+      else this.appendChild(value);
+    }
   }
 
   setAttribute(name: string, value: string) {
     this.attributes[name] = value;
   }
 
-  replaceChildren() {
+  replaceChildren(...children: TextNode[]) {
     this.children = [];
     this.textContent = '';
+    for (const child of children) this.appendChild(child);
   }
 
   querySelectorAll(selector: string): TextNode[] {
@@ -156,6 +176,307 @@ describe.each(['gradient', 'shader'] as const)('%s text entrance sampling', (pai
     renderTextAnimationAtFrame(host, element, 10);
     expect(segments[0]!.style.transform).toBe('');
     expect(segments[0]!.style.backfaceVisibility).toBe('');
+  });
+});
+
+describe('Arabic-script text entrance shaping', () => {
+  it.each(['grapheme', 'word'] as const)(
+    'types mixed Urdu and Latin as a continuous %s prefix',
+    (split) => {
+      const content = 'سَلام ۲۰۲۶ — Studio 0.34';
+      const node = new TextNode();
+      const host = node as unknown as HTMLElement;
+      const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+      element.textAnimation = {
+        ...element.textAnimation,
+        type: 'typewriter',
+        split,
+        durationFrames: 90,
+        cursor: 'bar',
+        cursorBlinkFrames: 15,
+      };
+      mountTextAnimationContent(host, element);
+      const value = node.querySelector('[data-ograf-typewriter-value]')!;
+      const cursor = node.querySelector('[data-ograf-text-cursor]')!;
+      const sample = (frame: number) => {
+        renderTextAnimationAtFrame(host, element, frame);
+        return textContents(value);
+      };
+      expect(sample(0)).toBe('');
+      expect(cursor.style.position).toBe('absolute');
+      expect(sample(30)).toMatch(/^سَلام/u);
+      expect(cursor.style.display).toBe('inline-block');
+      const partial = sample(60);
+      expect(content.startsWith(partial)).toBe(true);
+      expect(partial.length).toBeLessThan(content.length);
+      expect(sample(90)).toBe(content);
+      expect(cursor.style.display).toBe('none');
+      expect(sample(60)).toBe(partial);
+      expect(sample(0)).toBe('');
+    },
+  );
+
+  it('reveals a native bidi paragraph and restores one shaped run at rest', () => {
+    const content = 'لاہور ۲۰۲۶ — Studio 0.34 کی آزمائش';
+    const node = new TextNode();
+    const host = node as unknown as HTMLElement;
+    const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+    element.textAnimation = { ...element.textAnimation, type: 'word-reveal', durationFrames: 90 };
+    mountTextAnimationContent(host, element);
+    const words = node.querySelectorAll('[data-ograf-text-segment]');
+    const english = words.find((word) => textContents(word) === 'Studio')!;
+    const inner = english.querySelector('[data-ograf-text-segment-inner]')!;
+    expect(words.every((word) => word.style.display === 'inline')).toBe(true);
+    expect(inner.style.display).toBe('inline');
+    renderTextAnimationAtFrame(host, element, 60);
+    expect(Number.parseFloat(english.style.opacity)).toBeGreaterThan(0);
+    expect(Number.parseFloat(english.style.opacity)).toBeLessThan(1);
+    expect(inner.style.top).toMatch(/em$/);
+    const interimTop = inner.style.top;
+    renderTextAnimationAtFrame(host, element, 90);
+    const settled = node.querySelectorAll('[data-ograf-text-segment]');
+    expect(settled).toHaveLength(1);
+    expect(textContents(settled[0]!)).toBe(content);
+    expect(settled[0]!.style.top).toBeUndefined();
+    renderTextAnimationAtFrame(host, element, 60);
+    expect(node.querySelectorAll('[data-ograf-text-segment]')).toEqual(words);
+    expect(inner.style.top).toBe(interimTop);
+  });
+
+  it('animates one intact mixed Urdu block across completion, backward seek and replay', () => {
+    const content = 'سَلام، خبر 42 (Live)\nپاکستان ۲۰۲۶';
+    const node = new TextNode();
+    const host = node as unknown as HTMLElement;
+    const element = createTextElement({ content, language: 'ur', direction: 'auto' });
+    element.textAnimation = {
+      ...element.textAnimation,
+      type: 'rise',
+      split: 'grapheme',
+      durationFrames: 8,
+    };
+    mountTextAnimationContent(host, element);
+    const segments = node.querySelectorAll('[data-ograf-text-segment]');
+    expect(segments).toHaveLength(1);
+    const block = segments[0]!;
+    expect(node.querySelector('[data-ograf-text-shaping-group]')).toBe(block);
+    expect(block.textContent).toBe(content);
+
+    const sample = (frame: number) => {
+      renderTextAnimationAtFrame(host, element, frame);
+      expect(node.querySelector('[data-ograf-text-shaping-group]')).toBe(block);
+      expect(block.textContent).toBe(content);
+      return { ...block.style };
+    };
+    expect(sample(0)).toMatchObject({ opacity: '0', transform: 'translateY(0.75em)' });
+    const halfway = sample(4);
+    expect(halfway).toMatchObject({ opacity: '0.875', transform: 'translateY(0.09375em)' });
+    const complete = sample(8);
+    expect(complete).toMatchObject({ opacity: '1', transform: '' });
+    expect(sample(100)).toEqual(complete);
+    expect(sample(4)).toEqual(halfway);
+    expect(sample(0)).toMatchObject({ opacity: '0', transform: 'translateY(0.75em)' });
+  });
+
+  it('keeps a property animator on a single inner flow alongside the Rise transform', () => {
+    const content = 'سَلام، خبر 42';
+    const node = new TextNode();
+    const host = Object.assign(node, {
+      matches: (selector: string) => selector === '[data-ograf-modifier-text="true"]',
+      closest: () => null,
+    }) as unknown as HTMLElement;
+    const element = createTextElement({ content, language: 'ur' });
+    element.textAnimation = {
+      ...element.textAnimation,
+      type: 'rise',
+      durationFrames: 8,
+      animators: [normalizeTextPropertyAnimator({ durationFrames: 16, properties: { x: 12 } })],
+    };
+    mountTextAnimationContent(host, element);
+    const outer = node.querySelector('[data-ograf-text-shaping-group]')!;
+    const inners = outer.querySelectorAll('[data-ograf-text-animator-glyph]');
+    expect(inners).toHaveLength(1);
+    const inner = inners[0]!;
+
+    for (const [frame, rise, translation] of [
+      [4, 'translateY(0.09375em)', 'translate(6px, 0px)'],
+      [8, '', 'translate(0px, 0px)'],
+      [4, 'translateY(0.09375em)', 'translate(6px, 0px)'],
+    ] as const) {
+      renderTextAnimationAtFrame(host, element, frame);
+      expect(outer.style.transform).toBe(rise);
+      expect(inner.style.transform).toBe(`${translation} rotate(0deg) scale(1)`);
+      expect(outer.querySelectorAll('[data-ograf-text-animator-glyph]')).toEqual([inner]);
+      expect(textContents(outer)).toBe(content);
+    }
+  });
+
+  it.each([
+    { content: 'سَلام خبر', split: 'word', expected: ['سَلام', 'خبر'] },
+    { content: '١٢۳', split: 'grapheme', expected: ['١', '٢', '۳'] },
+    // Tatweel can also appear in Latin text on a path, which requires individual graphemes.
+    { content: 'A\u0640B', split: 'grapheme', expected: ['A', '\u0640', 'B'] },
+  ] as const)('keeps $split units for $content', ({ content, split, expected }) => {
+    const node = new TextNode();
+    const host = node as unknown as HTMLElement;
+    const element = createTextElement({ content, language: 'ur' });
+    element.textAnimation = { ...element.textAnimation, type: 'rise', split };
+    mountTextAnimationContent(host, element);
+    expect(
+      node.querySelectorAll('[data-ograf-text-segment]').map((unit) => textContents(unit)),
+    ).toEqual(expected);
+    expect(!!node.querySelector('[data-ograf-text-shaping-group]')).toBe(split === 'word');
+  });
+
+  it.each(['fade', 'rise', 'pop', ...newEffects] as const)(
+    'keeps the mixed Urdu paragraph in native layout for word-split %s',
+    (type) => {
+      const content = 'خبر ۲۰۲۶ — Studio 0.34 کا منظر';
+      const node = new TextNode();
+      const host = node as unknown as HTMLElement;
+      const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+      element.textAnimation = { ...element.textAnimation, type, split: 'word', durationFrames: 90 };
+      mountTextAnimationContent(host, element);
+      const words = node.querySelectorAll('[data-ograf-text-segment]');
+      expect(words.map((word) => textContents(word))).toEqual([
+        'خبر',
+        '۲۰۲۶',
+        '—',
+        'Studio',
+        '0.34',
+        'کا',
+        'منظر',
+      ]);
+      const flow = node.querySelector('[data-ograf-text-shaping-group]')!;
+      expect(flow.children.every((anchor) => anchor.style.position === 'relative')).toBe(true);
+      expect(words.every(({ style }) => style.position === 'absolute')).toBe(true);
+      expect(flow.children.map((anchor) => textContents(anchor.children[1]!))).toEqual(
+        words.map((word) => textContents(word)),
+      );
+      expect(
+        flow.children.every((anchor) => anchor.children[1]!.style.visibility === 'hidden'),
+      ).toBe(true);
+      renderTextAnimationAtFrame(host, element, 55);
+      const pose = words.map(({ style }) => ({ ...style }));
+      expect(pose.some(({ opacity }) => Number(opacity) > 0 && Number(opacity) < 1)).toBe(true);
+      if (type !== 'fade')
+        expect(pose.some(({ transform, filter }) => !!(transform || filter))).toBe(true);
+
+      renderTextAnimationAtFrame(host, element, 90);
+      const settled = node.querySelectorAll('[data-ograf-text-segment]');
+      expect(settled.map((word) => textContents(word))).toEqual([content]);
+      renderTextAnimationAtFrame(host, element, 55);
+      expect(node.querySelectorAll('[data-ograf-text-segment]')).toEqual(words);
+      expect(words.map(({ style }) => ({ ...style }))).toEqual(pose);
+    },
+  );
+});
+
+describe('bidirectional rolling text', () => {
+  it.each(['roll-up', 'roll-down'] as const)(
+    '%s keeps both Urdu sentences joined in motion and restores the authored run at rest',
+    (type) => {
+      const content = 'کل شہر میں دھوپ ہوگی\nشام کی خبر';
+      const previous = createTextElement({ content: 'کل شہر میں بارش ہوگی', direction: 'rtl' });
+      const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+      const node = new TextNode();
+      const host = node as unknown as HTMLElement;
+      element.textAnimation = { ...element.textAnimation, type, durationFrames: 90 };
+      mountTextAnimationContent(host, element, previous);
+      const sample = (frame: number) => {
+        renderTextAnimationAtFrame(host, element, frame);
+        return node.querySelectorAll('[data-ograf-text-roll-slot]');
+      };
+      const midpoint = sample(45);
+      expect(midpoint).toHaveLength(1);
+      const slot = midpoint[0]!;
+      expect(slot.style.display).toBe('block');
+      const outgoing = slot.querySelector('[data-ograf-text-roll-old]')!;
+      const incoming = slot.querySelector('[data-ograf-text-roll-new]')!;
+      expect(textContents(outgoing)).toBe(previous.content);
+      expect(textContents(incoming)).toBe(content);
+      const incomingTransform = incoming.style.transform;
+      expect(incomingTransform).toBe(
+        type === 'roll-up' ? 'translateY(12.5%)' : 'translateY(-12.5%)',
+      );
+      expect(sample(90).map((item) => textContents(item))).toEqual([content]);
+      expect(node.querySelector('[data-ograf-text-roll-new]')).toBeNull();
+      expect(sample(45)).toEqual(midpoint);
+      expect(incoming.style.transform).toBe(incomingTransform);
+    },
+  );
+
+  it.each(['125', '۱۲۵'])('rolls %s as left-to-right digit columns inside RTL text', (content) => {
+    const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+    const node = new TextNode();
+    const host = node as unknown as HTMLElement;
+    element.textAnimation = { ...element.textAnimation, type: 'roll-up', durationFrames: 90 };
+    mountTextAnimationContent(host, element);
+    renderTextAnimationAtFrame(host, element, 45);
+
+    const value = node.querySelector('[data-ograf-text-roll-value]')!;
+    const anchor = value.children[0]!.children[1]!;
+    const [columns, reference] = anchor.children;
+    expect(columns!.style.direction).toBe('ltr');
+    expect(columns!.style.unicodeBidi).toBe('isolate');
+    expect(reference!.style.visibility).toBe('hidden');
+    expect(textContents(reference!)).toBe(content);
+    expect(
+      columns!.querySelectorAll('[data-ograf-text-roll-new]').map((item) => textContents(item)),
+    ).toEqual([...content]);
+    renderTextAnimationAtFrame(host, element, 90);
+    expect(textContents(value)).toBe(content);
+    expect(node.querySelector('[data-ograf-text-roll-new]')).toBeNull();
+    renderTextAnimationAtFrame(host, element, 45);
+    expect(value.children[0]!.children[1]).toBe(anchor);
+  });
+
+  it('keeps the unchanged Urdu label joined while native count digits roll', () => {
+    const content = 'درجہ ۱۲۵ روپے';
+    const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+    const node = new TextNode();
+    const host = node as unknown as HTMLElement;
+    element.textAnimation = {
+      ...element.textAnimation,
+      type: 'count-up',
+      countRoll: 'up',
+      durationFrames: 90,
+    };
+    mountTextAnimationContent(host, element);
+    renderTextAnimationAtFrame(host, element, 45);
+    const value = node.querySelector('[data-ograf-text-roll-value]')!;
+    const [prefix, anchor, suffix] = value.children[0]!.children;
+    expect(textContents(prefix!)).toBe('درجہ ');
+    expect(textContents(suffix!)).toBe(' روپے');
+    const digits = anchor!
+      .querySelectorAll('[data-ograf-text-roll-new]')
+      .map((item) => textContents(item))
+      .join('');
+    expect(digits).toMatch(/^[۰-۹]+$/u);
+    expect(digits).not.toBe('۱۲۵');
+    renderTextAnimationAtFrame(host, element, 90);
+    expect(textContents(value)).toBe(content);
+  });
+
+  it('keeps a signed decimal bidi anchor in the phrase while its digits roll', () => {
+    const content = 'خبر Studio −۱۲۵٫۵ آج';
+    const element = createTextElement({ content, language: 'ur', direction: 'rtl' });
+    const previous = createTextElement({ content: 'خبر Studio −۱۲۴٫۵ آج', direction: 'rtl' });
+    const node = new TextNode();
+    const host = node as unknown as HTMLElement;
+    element.textAnimation = { ...element.textAnimation, type: 'roll-down', durationFrames: 90 };
+    mountTextAnimationContent(host, element, previous);
+    renderTextAnimationAtFrame(host, element, 45);
+
+    const value = node.querySelector('[data-ograf-text-roll-value]')!;
+    const [prefix, anchor, suffix] = value.children[0]!.children;
+    expect(textContents(prefix!)).toBe('خبر Studio −');
+    expect(textContents(anchor!.children[1]!)).toBe('۱۲۵٫۵');
+    expect(textContents(suffix!)).toBe(' آج');
+    expect(
+      anchor!.querySelectorAll('[data-ograf-text-roll-new]').map((item) => textContents(item)),
+    ).toEqual([...'۱۲۵٫۵']);
+    renderTextAnimationAtFrame(host, element, 90);
+    expect(textContents(value)).toBe(content);
   });
 });
 
@@ -292,7 +613,7 @@ describe.each(['gradient', 'shader'] as const)('%s counting text rendering', (pa
       expect(value.style.position).toBe('absolute');
       expect(textContents(spacer)).toBe(source);
       expect(spacer.style.visibility).toBe('hidden');
-      expect(node.attributes['aria-label']).toBe(source);
+      expect(node.attributes).toEqual({ role: 'img', 'aria-label': source });
     },
   );
 
@@ -586,4 +907,21 @@ describe.each(['gradient', 'shader'] as const)('%s rolling text rendering', (pai
         .join(''),
     ).toBe('100');
   });
+});
+
+describe('animated text for assistive technology', () => {
+  it('names the layer once, on a role that may carry a label, and hides the split glyphs', () => {
+    const { node } = fixture('fade', 'gradient', 'Goal');
+    expect(node.attributes).toEqual({ role: 'img', 'aria-label': 'Goal' });
+    expect(node.querySelector('[data-ograf-text-flow]')!.attributes['aria-hidden']).toBe('true');
+  });
+
+  it.each(['', ' \n'])(
+    'gives a text with nothing to say (%j) neither a role nor a label',
+    (content) => {
+      const { node } = fixture('fade', 'gradient', content);
+      expect(node.attributes).toEqual({});
+      expect(node.querySelector('[data-ograf-text-flow]')!.attributes['aria-hidden']).toBe('true');
+    },
+  );
 });

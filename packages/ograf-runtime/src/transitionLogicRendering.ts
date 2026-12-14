@@ -1,5 +1,5 @@
 import { hasTextAnimationSettings, textAnimationTotalFrames } from '@ograf-editor/scene-model';
-import { applyCompiledAutoLayout } from './autoLayoutRendering';
+import { applyCompositionFrameLayout, finishCompositionFrame } from './compositionFrame';
 import { animatesItsOwnUpdate, classifyElementDataChange } from './inPlaceData';
 import {
   resolveUpdateMotion,
@@ -8,15 +8,17 @@ import {
   type UpdateMotionSample,
 } from './updateMotion';
 import { inheritTickerPlayback, tickerReadinessScope } from './tickerRendering';
-import { applyCompiledMasks } from './maskRendering';
 import { LoopPlaybackController } from './loopPlayback';
-import { applyCompiledMotionPaths } from './motionPathRendering';
-import { applyCompiledTextPaths } from './textPathRendering';
-import { applyCompiledModifiers } from './modifierRendering';
+import { RealtimeImageSequenceClock } from './imageSequencePlayback';
 import { compositionHasBackdropBlur, setCompositionBackdropRoot } from './backdropEffectRendering';
 import { waitForLayerEffectsReady } from './effectCompositing';
 import { expandRuntimeCollections, isRuntimeCollectionLayerActive } from './runtimeCollections';
-import { bindRuntimePointerPosition, runtimeRelatedLayerId } from './runtimePointer';
+import {
+  bindRuntimePointerPosition,
+  runtimePointerPosition,
+  runtimeRelatedLayerId,
+  type RuntimePointerPosition,
+} from './runtimePointer';
 import { claimsRuntimeKeyboardInput } from './runtimeKeyboard';
 import {
   RuntimeVisualRules,
@@ -37,30 +39,30 @@ import {
   chartUpdateChangesDataOnly,
   type ChartAnimationHistoryEntry,
 } from './chartRendering';
-import {
-  applyCompiledClipPaths,
-  applyCompiledLayerVisualState,
-  sampleCompiledLayerVisualState,
-} from './loopRendering';
+import { applyCompiledLayerVisualState, sampleCompiledLayerVisualState } from './loopRendering';
 import {
   sampleTransitionLogicLayerVisualState,
   sampleTransitionLogicLifecycle,
+  transitionLogicMarkerFrame,
   type TransitionLogicLifecyclePose,
 } from './transitionLogicLifecycle';
 export type { TransitionLogicLifecyclePose } from './transitionLogicLifecycle';
 import {
+  compiledLayerContentOptions,
   disposeElementContent,
-  lottieBackingSizeForLayer,
   renderAnimatedElementAtTime,
   renderElementContent,
   setLottieDeterministicRendering,
   resolveBoundElement,
   waitForElementContentReady,
 } from './renderElement';
-import type { CompiledFontResource, CompiledGraphicDescriptor } from '@ograf-editor/ograf-types';
+import type {
+  CompiledFontResource,
+  CompiledGraphicDescriptor,
+  SharedGraphicPointerEdge,
+} from '@ograf-editor/ograf-types';
 import {
   hasElementMediaPaint,
-  hasElementShaderPaint,
   type Element as SceneElement,
   type LayerTransform,
   normalizeClockTimerSettings,
@@ -217,6 +219,8 @@ export interface TransitionLogicMount {
     input: import('@ograf-editor/scene-model').VisualRuleKeyboardInput,
     frame: number,
   ): boolean;
+  applySharedPointerPosition?(event: Pick<MouseEvent, 'clientX' | 'clientY'> | null): void;
+  applySharedPointerEdge?(input: SharedGraphicPointerEdge, frame: number): boolean;
   inheritRules(
     previous: TransitionLogicMount,
     previousData: Record<string, unknown>,
@@ -310,13 +314,23 @@ export function mountTransitionLogicComposition(options: {
   scheduleRule?(work: TransitionLogicRuleWork): void;
   /** Commit rule-driven data to the owning selection without replacing its animated DOM. */
   ruleDataChanged?(patch: Record<string, unknown>, frame: number): void;
+  captureSharedPointer?(
+    input: SharedGraphicPointerEdge,
+    event: MouseEvent,
+    position?: boolean,
+  ): void;
 }): TransitionLogicMount {
   const { parent, sharedKeys, hiddenLayers } = options;
+  // Canonical shared mounts have shared keys without local proxies and survive each Take.
+  const useOnAirSequenceClock =
+    !options.deterministic && sharedKeys !== undefined && hiddenLayers === undefined;
   let data = options.data;
   let dataSignature = JSON.stringify(data);
   const document = parent.ownerDocument;
   const compiled = structuredClone(options.descriptor);
   const descriptor = expandRuntimeCollections(compiled);
+  const endFrame =
+    descriptor.keyframes.find((key) => key.id === descriptor.endKeyframeId)?.frame ?? 0;
   // A template made entirely of retained shared instances has no local pixels or geometry
   // dependants. Its real components already own masks, fonts, rules and animated content.
   // Do not build a second invisible copy on every Take or replay checkpoint.
@@ -415,6 +429,7 @@ export function mountTransitionLogicComposition(options: {
   const unbindTimerAlarms: Array<() => void> = [];
   const canonicalClocks = new Map<string, { mount: TransitionLogicMount; sourceLayerId: string }>();
   let onAir = false;
+  const imageSequenceClock = new RealtimeImageSequenceClock();
   let everActivated = false;
   let dataActivated = false;
   let playedIn = false;
@@ -466,6 +481,17 @@ export function mountTransitionLogicComposition(options: {
   let fontDocument: Document | null = null;
   let fontsReady: Promise<unknown> = Promise.resolve();
   const clickTimers = new Set<ReturnType<typeof setTimeout>>();
+  const sharedPointerEdges = new Map<string, (input: SharedGraphicPointerEdge) => boolean>();
+  const updatePointer = (pointer: RuntimePointerPosition | null) => {
+    if (disposed) return;
+    const fired = rules.pointerChanged(onAir ? pointer : null, data);
+    if (pointer && !rules.hasMouseConditions) return;
+    const timestamp = (currentFrame * 1000) / descriptor.frameRate;
+    rules.update(data, timestamp);
+    rules.publish(timestamp);
+    for (const layer of descriptor.layers) refreshContent(layer, layerEls.get(layer.id)!);
+    if (onAir) scheduleRules(fired, currentFrame, true);
+  };
   const disposePointer =
     !options.deterministic && options.scheduleRule
       ? bindRuntimePointerPosition({
@@ -475,16 +501,7 @@ export function mountTransitionLogicComposition(options: {
           viewport: host,
           descriptor,
           enabled: () => !disposed && onAir && host.style.visibility !== 'hidden',
-          changed: (pointer) => {
-            if (disposed) return;
-            const fired = rules.pointerChanged(onAir ? pointer : null, data);
-            if (pointer && !rules.hasMouseConditions) return;
-            const timestamp = (currentFrame * 1000) / descriptor.frameRate;
-            rules.update(data, timestamp);
-            rules.publish(timestamp);
-            for (const layer of descriptor.layers) refreshContent(layer, layerEls.get(layer.id)!);
-            if (onAir) scheduleRules(fired, currentFrame, true);
-          },
+          changed: updatePointer,
         })
       : () => {};
 
@@ -716,20 +733,9 @@ export function mountTransitionLogicComposition(options: {
     const staged = stagedImages.get(stagedKey);
     if (staged?.loaded) stagedImages.delete(stagedKey);
     renderElementContent(element, resolved, 0, {
+      ...compiledLayerContentOptions(descriptor, layer, resolved),
       timestampMs: (Math.max(0, currentFrame - tickerOriginFrame) * 1000) / descriptor.frameRate,
-      frameRate: descriptor.frameRate,
-      rendererPlugins: descriptor.rendererPlugins,
-      chartMarkAnimations: layer.chartMarkAnimations,
       ...(staged?.loaded ? { stagedImage: staged } : {}),
-      ...(resolved.type === 'lottie'
-        ? { lottieBackingSize: lottieBackingSizeForLayer(layer) }
-        : {}),
-      ...(hasElementShaderPaint(resolved) || hasElementMediaPaint(resolved)
-        ? {
-            shaderBackingSize: shaderBackingSizeForLayer(layer),
-            shaderStrokePadding: shaderStrokePaddingForLayer(layer),
-          }
-        : {}),
     });
   }
 
@@ -957,8 +963,9 @@ export function mountTransitionLogicComposition(options: {
             | 'pointer-down'
             | 'pointer-up',
           relatedHostLayerId?: string,
+          replay = false,
         ) => {
-          if (!interactive()) return;
+          if (!replay && !interactive()) return;
           scheduleRules(
             rules.eventFired(trigger, data, {
               hostLayerId: layer.id,
@@ -968,41 +975,63 @@ export function mountTransitionLogicComposition(options: {
             true,
           );
         };
+        const capture = (
+          type: SharedGraphicPointerEdge['type'],
+          event: MouseEvent,
+          relatedLayerId?: string,
+          position?: boolean,
+        ) => {
+          if (interactive())
+            options.captureSharedPointer?.(
+              {
+                type,
+                target: { layerId: layer.id },
+                ...(relatedLayerId ? { relatedLayerId } : {}),
+              },
+              event,
+              position,
+            );
+        };
         element.addEventListener('click', (event) => {
           if (event.detail > 1) return;
           if (!triggers.has('click')) return;
           if (triggers.has('double-click')) {
             const timer = setTimeout(() => {
               clickTimers.delete(timer);
+              capture('click', event, undefined, false);
               fire('click');
             }, 500);
             clickTimers.add(timer);
-          } else fire('click');
+          } else {
+            capture('click', event);
+            fire('click');
+          }
         });
-        element.addEventListener('dblclick', () => {
+        element.addEventListener('dblclick', (event) => {
           for (const timer of clickTimers) clearTimeout(timer);
           clickTimers.clear();
+          capture('double-click', event);
           fire('double-click');
         });
         let hovered = false;
+        const hover = (next: boolean, relatedHostLayerId?: string) => {
+          if (hovered === next || (next && !hasHover)) return;
+          hovered = next;
+          rules.hoverChanged(layer.id, next, data, relatedHostLayerId);
+          rules.update(data, (currentFrame * 1000) / descriptor.frameRate);
+          if (next) scheduleRules(rules.hoverEntered(layer.id, data), currentFrame, true);
+        };
         element.addEventListener('pointerenter', (event) => {
           if (!interactive()) return;
           const relatedHostLayerId = runtimeRelatedLayerId(event, layerEls);
-          if (hasHover && !hovered) {
-            hovered = true;
-            rules.hoverChanged(layer.id, true, data, relatedHostLayerId);
-            rules.update(data, (currentFrame * 1000) / descriptor.frameRate);
-            scheduleRules(rules.hoverEntered(layer.id, data), currentFrame, true);
-          }
+          capture('pointer-enter', event, relatedHostLayerId);
+          hover(true, relatedHostLayerId);
           fire('pointer-enter', relatedHostLayerId);
         });
         element.addEventListener('pointerleave', (event) => {
           const relatedHostLayerId = runtimeRelatedLayerId(event, layerEls);
-          if (hovered) {
-            hovered = false;
-            rules.hoverChanged(layer.id, false, data, relatedHostLayerId);
-            rules.update(data, (currentFrame * 1000) / descriptor.frameRate);
-          }
+          capture('pointer-exit', event, relatedHostLayerId, false);
+          hover(false, relatedHostLayerId);
           fire('pointer-leave', relatedHostLayerId);
         });
         let pressed = false;
@@ -1010,15 +1039,46 @@ export function mountTransitionLogicComposition(options: {
           if (event.button !== 0) return;
           pressed = true;
           if (triggers.has('pointer-up')) element.setPointerCapture?.(event.pointerId);
+          capture('pointer-down', event);
           fire('pointer-down');
         });
         element.addEventListener('pointerup', (event) => {
           if (event.button !== 0 || !pressed) return;
           pressed = false;
+          capture('pointer-up', event);
           fire('pointer-up');
         });
-        element.addEventListener('pointercancel', () => {
+        element.addEventListener('pointercancel', (event) => {
+          if (pressed) capture('pointer-cancel', event, undefined, false);
           pressed = false;
+        });
+        sharedPointerEdges.set(layer.id, (input) => {
+          switch (input.type) {
+            case 'pointer-enter':
+            case 'pointer-exit':
+              hover(input.type === 'pointer-enter', input.relatedLayerId);
+              fire(
+                input.type === 'pointer-enter' ? 'pointer-enter' : 'pointer-leave',
+                input.relatedLayerId,
+                true,
+              );
+              break;
+            case 'pointer-down':
+              pressed = true;
+              fire(input.type, undefined, true);
+              break;
+            case 'pointer-up':
+              if (!pressed) return false;
+              pressed = false;
+              fire(input.type, undefined, true);
+              break;
+            case 'pointer-cancel':
+              pressed = false;
+              break;
+            default:
+              fire(input.type, undefined, true);
+          }
+          return true;
         });
       }
     }
@@ -1126,6 +1186,15 @@ export function mountTransitionLogicComposition(options: {
   const mount: TransitionLogicMount = {
     host,
     layerElement: (id) => layerEls.get(id),
+    applySharedPointerPosition(event) {
+      if (!disposed && onAir && !options.deterministic && options.scheduleRule)
+        updatePointer(event ? runtimePointerPosition(host, descriptor, event) : null);
+    },
+    applySharedPointerEdge(input, frame) {
+      if (disposed || !onAir || options.deterministic || !options.scheduleRule) return false;
+      currentFrame = frame;
+      return sharedPointerEdges.get(input.target.layerId)?.(input) ?? false;
+    },
     get startFrame() {
       return startFrame;
     },
@@ -1370,6 +1439,8 @@ export function mountTransitionLogicComposition(options: {
     setOnAir(next, frame) {
       if (next === onAir || disposed) return;
       onAir = next;
+      if (next) imageSequenceClock.start((frame * 1000) / descriptor.frameRate);
+      else imageSequenceClock.reset();
       if (next) everActivated = true;
       for (const clock of clocks.values()) {
         if (clock.onAir === next) continue;
@@ -1599,6 +1670,7 @@ export function mountTransitionLogicComposition(options: {
       if (disposed) return;
       applyDueData(frame);
       currentFrame = frame;
+      const previousLifecycle = currentLifecycle;
       currentLifecycle = lifecycle;
       sampleTimerAlarms(frame);
       rules.publish((frame * 1000) / descriptor.frameRate);
@@ -1606,6 +1678,10 @@ export function mountTransitionLogicComposition(options: {
       const elapsedFrames = Math.max(0, frame - mount.startFrame);
       const elapsedMs = (elapsedFrames * 1000) / descriptor.frameRate;
       const timing = sampleTransitionLogicLifecycle(descriptor, frame, startFrame, lifecycle);
+      const sequenceLifecycle =
+        lifecycle?.phase === 'hold' && previousLifecycle?.phase === 'in'
+          ? previousLifecycle
+          : lifecycle;
       const dormant = skipHiddenSimpleVisuals
         ? new Set(
             descriptor.layers
@@ -1705,9 +1781,7 @@ export function mountTransitionLogicComposition(options: {
         );
       }
       const modifierContext = { timestampMs: elapsedMs, clockText: clockDisplays };
-      applyCompiledAutoLayout(descriptor, states, data, layerEls, modifierContext);
-      applyCompiledMotionPaths(descriptor, states);
-      applyCompiledModifiers(descriptor, states, data, layerEls, modifierContext);
+      applyCompositionFrameLayout(descriptor, states, data, layerEls, modifierContext);
       for (const layer of descriptor.layers) {
         const element = layerEls.get(layer.id)!;
         const resolved = content.get(layer.id)!;
@@ -1756,6 +1830,10 @@ export function mountTransitionLogicComposition(options: {
               : snapshot.frame,
           );
         } else if (resolved.type !== 'audio') {
+          const markerFrame =
+            resolved.type === 'image-sequence' && resolved.startFrame
+              ? transitionLogicMarkerFrame(resolved.startFrame, timing, endFrame, sequenceLifecycle)
+              : undefined;
           renderAnimatedElementAtTime(
             element,
             resolved,
@@ -1765,6 +1843,22 @@ export function mountTransitionLogicComposition(options: {
             {
               playing,
               chartMarkFrame: timing.frame,
+              ...(resolved.type === 'image-sequence' && {
+                imageSequenceSourceFrame: states.get(layer.id)?.paintTracks.sourceFrame?.[0]?.value,
+                imageSequenceFrameRate: descriptor.frameRate,
+                ...((useOnAirSequenceClock || (resolved.startFrame && lifecycle)) && {
+                  imageSequenceElapsedMs: imageSequenceClock.sample(
+                    layer.id,
+                    resolved.startFrame,
+                    timing.frame,
+                    (frame * 1000) / descriptor.frameRate,
+                    descriptor.frameRate,
+                    markerFrame === undefined
+                      ? undefined
+                      : (markerFrame * 1000) / descriptor.frameRate,
+                  ),
+                }),
+              }),
             },
           );
           if (resolved.type === 'chart') {
@@ -1812,14 +1906,13 @@ export function mountTransitionLogicComposition(options: {
         }
         applyCompiledLayerVisualState(element, states.get(layer.id)!, elapsedMs);
       }
-      applyCompiledTextPaths(
+      finishCompositionFrame(
         descriptor,
         states,
+        data,
         layerEls,
         (layer) => content.get(layer.id) ?? layer.element,
       );
-      applyCompiledClipPaths(descriptor, layerEls, states);
-      applyCompiledMasks(descriptor, layerEls, states, data);
       // Shared proxies remain available to masks/layout, but are painted by their retained host.
       for (const id of hiddenLayers ?? []) {
         const element = layerEls.get(id);

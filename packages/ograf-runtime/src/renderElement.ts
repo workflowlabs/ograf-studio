@@ -10,6 +10,7 @@ import {
   isGradientPaint,
   LOTTIE_READY_TIMEOUT_MS,
   lottiePlayerFrameAtTime,
+  imageSequenceFrameIndex,
   paintToCss,
   type Element,
   type LayerAnimationTracks,
@@ -17,7 +18,7 @@ import {
   type CompiledChartMarkAnimations,
   type LayerEffects,
 } from '@ograf-editor/scene-model';
-import type { CompiledLayer } from '@ograf-editor/ograf-types';
+import type { CompiledGraphicDescriptor, CompiledLayer } from '@ograf-editor/ograf-types';
 import {
   resolveVisualRuleEffects,
   resolveVisualRuleElement,
@@ -26,13 +27,14 @@ import {
 import { resolveLayerBindingEffects, resolveLayerBindingElement } from './runtimeBindings';
 import lottie, { type AnimationItem } from 'lottie-web/build/player/lottie_light_canvas.js';
 import { mountPattern, applyPatternPaint } from './patternRendering';
-import { disposeLayerEffects, waitForLayerEffectsReady } from './effectCompositing';
+import { disposeLayerEffects, waitForLayerEffectsReady, type GpuWork } from './effectCompositing';
 import {
   waitForShadersReady,
   waitForShadersComplete,
   disposeShader,
   mountShader,
   renderShaderAtTime,
+  shaderBackingSizeForLayer,
   updateShaderParameters,
 } from './shaderRendering';
 import {
@@ -40,6 +42,7 @@ import {
   mountShaderPaintContent,
   renderShaderPaintAtTime,
   shaderPaintBaseHost,
+  shaderStrokePaddingForLayer,
   updateShaderPaintContent,
   waitForShaderPaintContentReady,
 } from './shaderPaintRendering';
@@ -62,6 +65,10 @@ import {
   refreshCroppedImages,
 } from './sourceCropRendering';
 import { resolveMediaTimelinePosition } from './mediaTimeline';
+import {
+  IMAGE_SEQUENCE_FRAME_ATTRIBUTE,
+  type ImageSequenceFrameOptions,
+} from './imageSequencePlayback';
 import {
   disposeChart,
   applyChartPaintTracks,
@@ -121,6 +128,7 @@ interface MountedTextFit {
 
 const textFits = new WeakMap<HTMLElement, MountedTextFit>();
 const textFitCallbacks = new WeakMap<HTMLElement, () => void>();
+const basePaintCache = new WeakMap<HTMLElement, { serialized: string; paint: Paint }>();
 const clockContentOptions = new WeakMap<HTMLElement, ElementContentRenderOptions>();
 interface MountedLottie {
   container: HTMLElement;
@@ -173,6 +181,25 @@ export interface ElementContentRenderOptions {
   chartMarkAnimations?: CompiledChartMarkAnimations | undefined;
   /** An image already loaded and decoded for this source, used instead of fetching it again. */
   stagedImage?: { src: string; image: HTMLImageElement } | undefined;
+}
+
+export function compiledLayerContentOptions(
+  descriptor: Pick<CompiledGraphicDescriptor, 'frameRate' | 'rendererPlugins'>,
+  layer: CompiledLayer,
+  element = layer.element,
+): ElementContentRenderOptions {
+  return {
+    frameRate: descriptor.frameRate,
+    rendererPlugins: descriptor.rendererPlugins,
+    chartMarkAnimations: layer.chartMarkAnimations,
+    ...(element.type === 'lottie' ? { lottieBackingSize: lottieBackingSizeForLayer(layer) } : {}),
+    ...(hasElementShaderPaint(element) || hasElementMediaPaint(element)
+      ? {
+          shaderBackingSize: shaderBackingSizeForLayer(layer),
+          shaderStrokePadding: shaderStrokePaddingForLayer(layer),
+        }
+      : {}),
+  };
 }
 
 function constrainLottieBackingSize(
@@ -373,8 +400,18 @@ function mountedLottiesWithin(root: ParentNode): MountedLottie[] {
   return mounted;
 }
 
-/** Waits for embedded assets and surfaces shader compilation, context, and draw failures. */
-export async function waitForElementContentReady(root: ParentNode): Promise<void> {
+/**
+ * Waits for embedded assets and surfaces shader compilation, context, and draw failures.
+ *
+ * `submitted` returns once every draw is handed to the GPU. That is all the page's own next paint
+ * needs, because the browser holds a paint until the GPU has caught up with it. Only `completed`
+ * also waits for the GPU's word that the frame is done, which is what reports a failed draw and
+ * what a pixel readback must wait for; in Chrome that word arrives about 10 ms later.
+ */
+export async function waitForElementContentReady(
+  root: ParentNode,
+  gpuWork: GpuWork = 'completed',
+): Promise<void> {
   await waitForTickersReady(root);
   root = tickerReadinessScope(root);
   refreshCroppedImages(root);
@@ -386,8 +423,8 @@ export async function waitForElementContentReady(root: ParentNode): Promise<void
   await waitForShaderPaintContentReady(root);
   await waitForMediaPaintContentReady(root);
   await waitForShadersReady(root);
-  await waitForLayerEffectsReady(root);
-  await waitForShadersComplete(root);
+  await waitForLayerEffectsReady(root, gpuWork);
+  if (gpuWork === 'completed') await waitForShadersComplete(root);
   refreshCroppedImages(root);
 }
 
@@ -535,6 +572,7 @@ export function disposeElementContent(container: HTMLElement): void {
   mountedFit?.probe?.remove();
   textFits.delete(container);
   textFitCallbacks.delete(container);
+  basePaintCache.delete(container);
   container.replaceChildren();
   delete container.dataset.ografBasePaint;
 }
@@ -548,6 +586,7 @@ export function applyAnimatedPaint(
   container: HTMLElement,
   tracks: LayerAnimationTracks,
   frame: number,
+  fitLayoutChanged = true,
 ): void {
   const directChild = container.firstElementChild as HTMLElement | null;
   const outerHost = directChild?.classList?.contains('layer-content-host')
@@ -561,7 +600,12 @@ export function applyAnimatedPaint(
   const content = renderHost.firstElementChild as HTMLElement | null;
   if (!content) return;
   if (serialized) {
-    const paint = JSON.parse(serialized) as Paint;
+    let cached = basePaintCache.get(renderHost);
+    if (cached?.serialized !== serialized) {
+      cached = { serialized, paint: JSON.parse(serialized) as Paint };
+      basePaintCache.set(renderHost, cached);
+    }
+    const { paint } = cached;
     const sampledPaint = getPaintAtFrame(paint, tracks, frame);
     const background = paintToCss(sampledPaint);
     for (const fillHost of textCrawlPaintTargets(renderHost) ?? [
@@ -583,16 +627,26 @@ export function applyAnimatedPaint(
   const strokeTrack = tracks.strokeWidth ?? [];
   if (strokeTrack.length > 0) {
     const fallback = strokeTrack[0]?.value ?? 0;
-    content.style.webkitTextStrokeWidth = `${Math.max(
-      0,
-      getTrackValueAtFrame(strokeTrack, frame, fallback),
-    )}px`;
-    content.style.paintOrder = 'stroke fill';
+    const strokeWidth = `${Math.max(0, getTrackValueAtFrame(strokeTrack, frame, fallback))}px`;
+    const strokeChanged = content.style.webkitTextStrokeWidth !== strokeWidth;
+    if (strokeChanged) content.style.webkitTextStrokeWidth = strokeWidth;
+    if (content.style.paintOrder !== 'stroke fill') content.style.paintOrder = 'stroke fill';
     for (const copy of textCrawlPaintTargets(renderHost) ?? []) {
       copy.style.webkitTextStrokeWidth = content.style.webkitTextStrokeWidth;
       copy.style.paintOrder = 'stroke fill';
     }
-    textFitCallbacks.get(renderHost)?.();
+    const fit = textFits.get(renderHost);
+    // A known size or visibility change still refits synchronously, including on exact seeks.
+    // Other hosts keep the synchronous path unless they can prove the layout is unchanged.
+    if (
+      fitLayoutChanged ||
+      strokeChanged ||
+      !fit?.observer ||
+      fit.inputs?.document !== renderHost.ownerDocument ||
+      fit.inputs?.fontStatus !== renderHost.ownerDocument.fonts?.status
+    ) {
+      textFitCallbacks.get(renderHost)?.();
+    }
   }
 }
 
@@ -1140,6 +1194,8 @@ export function renderElementContent(
             : undefined;
         if (src) {
           const img = document.createElement('img');
+          // Paint backings await their sequence frames when updating the alpha mask.
+          if (!options.requiresImageAlpha) img.setAttribute(IMAGE_SEQUENCE_FRAME_ATTRIBUTE, '');
           applyContentBaseStyle(img);
           img.style.background = 'transparent';
           img.style.objectFit = element.fit ?? 'contain';
@@ -1318,7 +1374,11 @@ export function renderAnimatedElementAtTime(
   container: HTMLElement,
   element: Element,
   elapsedMs: number,
-  options: { playing?: boolean; chartMarkFrame?: number } = {},
+  options: ImageSequenceFrameOptions & {
+    playing?: boolean;
+    chartMarkFrame?: number;
+    imageSequenceElapsedMs?: number;
+  } = {},
 ): void {
   if (element.type === 'ticker') {
     renderTickerAtTime(container, element, elapsedMs, options);
@@ -1348,8 +1408,26 @@ export function renderAnimatedElementAtTime(
     renderShaderPaintAtTime(container, elapsedMs);
     return;
   }
-  if (renderMediaPaintAtTime(container, elapsedMs, options.playing)) return;
-  if (renderShaderPaintAtTime(container, elapsedMs)) return;
+  const baseElapsedMs =
+    element.type === 'image-sequence' ? (options.imageSequenceElapsedMs ?? elapsedMs) : elapsedMs;
+  const sequenceFrameOptions =
+    element.type === 'image-sequence'
+      ? {
+          imageSequenceSourceFrame: options.imageSequenceSourceFrame,
+          imageSequenceFrameRate: options.imageSequenceFrameRate,
+        }
+      : undefined;
+  if (
+    renderMediaPaintAtTime(
+      container,
+      elapsedMs,
+      options.playing,
+      baseElapsedMs,
+      sequenceFrameOptions,
+    )
+  )
+    return;
+  if (renderShaderPaintAtTime(container, elapsedMs, baseElapsedMs, sequenceFrameOptions)) return;
   if (element.type === 'chart') {
     const frameRate = Math.max(1, Number(container.dataset.ografFrameRate) || 25);
     renderChartAnimationAtFrame(container, element, (elapsedMs / 1000) * frameRate);
@@ -1374,13 +1452,16 @@ export function renderAnimatedElementAtTime(
   }
   if (element.type === 'image-sequence') {
     if (element.frames.length === 0) return;
-    const rawFrame = Math.max(0, Math.floor((elapsedMs / 1000) * Math.max(1, element.fps)));
-    const frameIndex = element.loop
-      ? rawFrame % element.frames.length
-      : Math.min(rawFrame, element.frames.length - 1);
+    const frameIndex = imageSequenceFrameIndex(
+      element,
+      baseElapsedMs,
+      options.imageSequenceFrameRate ?? (Number(container.dataset.ografFrameRate) || 25),
+      options.imageSequenceSourceFrame,
+    );
     const image = container.firstElementChild as HTMLImageElement | null;
     const src = element.frames[frameIndex];
     if (image?.tagName === 'IMG' && src) {
+      if (image.getAttribute('src') === src) return;
       if (container.dataset.ografShaderBase === 'true' && /^https?:/i.test(src))
         image.crossOrigin = 'anonymous';
       image.src = src;

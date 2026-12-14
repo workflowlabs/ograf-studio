@@ -1,30 +1,17 @@
 import { useEditorWindow } from '../layout/EditorWindow';
-import { useDockPaneVisible } from '../layout/PaneVisibilityContext';
-import { usePaneRequestStore } from '../state/paneRequestStore';
 import { PropertyRow } from '../components/PropertyRow';
 import { CollapsibleSection } from '../components/CollapsibleSection';
 import { OgrafLogo } from '../components/OgrafLogo';
-import { TemplateSaveDialog } from '../components/TemplateSaveDialog';
 import { PresentationBackground } from '../components/PresentationBackground';
 import { ProgramGuides } from '../components/ProgramGuides';
 import { PreviewFpsControls, PreviewFpsOverlay } from '../components/PreviewFpsOverlay';
 import { getCompositionOutputRect } from '@ograf-editor/scene-model';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   assembleManifest,
   BUILT_IN_EXPORT_PROFILES,
   compileDescriptor,
   getExportProfile,
-  getOfflinePreviewFileName,
-  type ExportProfile,
   type ExportProfileMode,
 } from '@ograf-editor/codegen';
 import { registerGraphicElement, type StudioFrameCueDetail } from '@ograf-editor/ograf-runtime';
@@ -41,11 +28,9 @@ import {
   hasElementMediaPaint,
   runBroadcastQa,
   type BroadcastQaIssue,
-  type Project,
 } from '@ograf-editor/scene-model';
 import { useActiveComposition, useProjectStore } from '../state/projectStore';
 import { useProjectSetStore } from '../state/projectSetStore';
-import { normalizeStudioExportDefaults } from '../state/workspaceModel';
 import { useWorkspaceStore } from '../state/workspaceStore';
 import { useTimelineStore } from '../state/timelineStore';
 import { useEditorPreviewSourceStore } from '../state/editorPreviewSourceStore';
@@ -57,18 +42,7 @@ import {
   assertStudioRendererPluginsAllowed,
   useRendererPluginSettingsStore,
 } from '../state/pluginSettingsStore';
-import {
-  exportProjectAsZip,
-  type ExportFileFormat,
-  type ExportZipResult,
-} from '../state/exportPackage';
-import {
-  getCertifiedCoordinatedSaveSnapshot,
-  retryCertifiedCoordinatedSave,
-  subscribeCertifiedCoordinatedSave,
-} from '../state/projectSetExport';
-import { exportSetInStudio } from '../state/studioSetExport';
-import { CoordinatedExportError } from '../state/certifiedArtifactSave';
+import { resolveStudioRendererComposition } from '../state/studioRendererResolution';
 import {
   buildExportArtifacts,
   certifyExportArtifacts,
@@ -108,23 +82,36 @@ import { measureAgentText } from '../state/agentCapture';
 import { Panel } from './Panel';
 import { PreviewDataFields } from './PreviewDataFields';
 import { PreviewPlayoutControls } from './PreviewPlayoutControls';
+import { SyncViewersControl } from './SyncViewersControl';
 import { FrameCueLog, type FrameCueLogEntry } from './FrameCueLog';
 import { ChartRendererUpgradeNotice } from './ChartRendererUpgradeNotice';
 import {
   publishPlayoutControls,
+  sharedSlotDataKey,
+  stageSharedPreviewSlotField,
   unregisterPlayoutControls,
   type PlayoutControlsSession,
 } from '../state/playoutControlsStore';
+import { acknowledgePreviewSlotFields } from '../state/previewSlotDataStore';
 import { PreviewControlsHeading } from './PreviewControlsHeading';
 import { usePreviewControlsPosition } from './usePreviewControlsPosition';
 import { usePreviewControlsInteraction } from './usePreviewControlsInteraction';
 import { didFinishPreviewEdit } from './previewControlsInteraction';
 import { PreviewError } from './PreviewError';
+import { SharedPlayoutLinks } from './SharedPlayoutLinks';
+import {
+  hasSharedPlayoutContent,
+  setSharedPlayoutLiveSnapshot,
+  sharedPlayoutTargetKey,
+  useSharedPlayoutEditor,
+} from '../state/sharedPlayoutEditor';
+import { useSharedLivePreview } from '../state/sharedLivePreview';
 import { usePreviewPresentationSuspended } from './usePreviewPresentationSuspended';
 import { useTickerUpdateStatuses } from './useTickerUpdateStatuses';
 import { resolveSourceOverlayGeometry } from './sourceOverlay';
 import { mediaCompatibleExportProfile, mediaCompatibleRenderType } from './mediaExportProfile';
 import { defaultTemplateExportProfile, hasEnabledExternalFeed } from './templateExportProfile';
+import { requestStudioExport } from '../state/studioExportDialogStore';
 import './PreviewExportPanel.css';
 
 interface LogEntry {
@@ -133,25 +120,6 @@ interface LogEntry {
   paramsSummary: string;
   resultSummary: string;
   isError: boolean;
-}
-
-function exportActionLabel(format: ExportFileFormat): string {
-  return format === 'html'
-    ? 'Export HTML'
-    : format === 'both'
-      ? 'Export ZIP and HTML'
-      : 'Export OGraf ZIP';
-}
-
-function exportCompletionMessage(result: Pick<ExportZipResult, 'saveResult' | 'files'>): string {
-  if (result.saveResult === 'prepared') return 'Export ready. Choose Save or Download.';
-  const completed = result.files.flatMap(({ fileName, saveResult }) => {
-    if (saveResult === 'saved') return ['Export saved.'];
-    if (saveResult === 'downloaded') return [`Download requested for “${fileName}”.`];
-    return [];
-  });
-  if (result.saveResult === 'cancelled') completed.push('Export cancelled.');
-  return completed.join(' ') || 'Export completed.';
 }
 
 type RetainedPreviewGraphic = HTMLElement &
@@ -189,13 +157,8 @@ function successful(result: unknown): boolean {
 
 export function SingleTemplatePreviewExportPanel() {
   const { window, document: ownerDocument } = useEditorWindow();
-  const paneVisible = useDockPaneVisible();
-  const exportRevealRequest = usePaneRequestStore((state) =>
-    state.request?.pane === 'export' && state.request.section === 'preview.export'
-      ? state.request.id
-      : undefined,
-  );
   const project = useProjectStore((s) => s.project);
+  const documentLoadRevision = useProjectStore((s) => s.documentLoadRevision);
   const projectSet = useProjectSetStore((state) => state.projectSet);
   const activeTemplateId = useProjectSetStore((state) => state.activeTemplateId);
   const templateIndex =
@@ -213,23 +176,74 @@ export function SingleTemplatePreviewExportPanel() {
   const needsRulePlayoutPreview = project.compositions.some(hasRulePlayoutActions);
   const behavior = useBehaviorPreviewStore();
   const behaviorActive = !syncEditorPreview && Boolean(behavior.requestId);
+  const [renderType, setRenderType] = useState<RenderType>('realtime');
+  const [requestedSharedPublication, setRequestedSharedPublication] = useState<string | null>(null);
+  const sharedLinks = useSharedPlayoutEditor((state) => state.links);
+  const publishedSource = useSharedPlayoutEditor((state) => state.publishedSource);
+  const publishedId = useSharedPlayoutEditor((state) => state.publicationId);
+  const publicationKey = useSharedPlayoutEditor((state) => state.publicationKey);
+  const sharedPreparationError = useSharedPlayoutEditor((state) => state.error);
+  const targetKey = sharedPlayoutTargetKey(
+    documentLoadRevision,
+    projectSet?.transitionLogic ? projectSet.id : undefined,
+    activeTemplateId,
+    project.id,
+    composition.id,
+  );
+  const availableSharedPublication = targetKey === publicationKey ? publishedId : null;
+  const viewingPublishedCopy =
+    availableSharedPublication !== null &&
+    requestedSharedPublication === availableSharedPublication;
+  const publishedSet = publishedSource && 'set' in publishedSource ? publishedSource.set : null;
+  const sharedTemplate = publishedSet?.templates.find(
+    (template) => template.id === activeTemplateId,
+  );
+  const sharedSourceMatches = publishedSet
+    ? Boolean(sharedTemplate)
+    : Boolean(
+        publishedSource &&
+        'composition' in publishedSource &&
+        publishedSource.composition === composition,
+      );
+  // Standalone edits and new set members use the current composition. The operator can still
+  // monitor and control the published copy from Shared Live.
+  const sharedPlaybackAllowed =
+    availableSharedPublication !== null &&
+    !syncEditorPreview &&
+    !behaviorActive &&
+    renderType === 'realtime';
+  const sharedLiveEnabled = sharedPlaybackAllowed && (viewingPublishedCopy || sharedSourceMatches);
+  // A coordinated publication still supplies lane state for live data while a new child is edited.
+  const mountedSharedPublication =
+    sharedPlaybackAllowed && (sharedLiveEnabled || publishedSet)
+      ? availableSharedPublication
+      : null;
+  const localPreviewHasContent = hasSharedPlayoutContent(composition);
+  const sharedSet = sharedLiveEnabled ? publishedSet : null;
+  const sharedDefinition = sharedSet?.transitionLogic;
+  const previewComposition =
+    sharedLiveEnabled && publishedSource && 'composition' in publishedSource
+      ? publishedSource.composition
+      : (sharedLiveEnabled &&
+          sharedTemplate?.project.compositions.find((entry) => entry.id === composition.id)) ||
+        composition;
   const output =
     syncEditorPreview && matchingEditorSource
       ? matchingEditorSource.output
       : behaviorActive
         ? { width: behavior.width, height: behavior.height }
-        : getCompositionOutputRect(composition);
+        : getCompositionOutputRect(previewComposition);
   const testValues = useTestDataStore((s) => s.values);
   const functionOutputs = useMemo(
-    () => new Set((composition.functions ?? []).flatMap((fn) => Object.values(fn.outputs))),
-    [composition.functions],
+    () => new Set((previewComposition.functions ?? []).flatMap((fn) => Object.values(fn.outputs))),
+    [previewComposition.functions],
   );
   const previewFields = useMemo(
     () =>
       behaviorActive
         ? behavior.dataFields
-        : composition.dataFields.filter((field) => !functionOutputs.has(field.id)),
-    [behaviorActive, behavior.dataFields, composition.dataFields, functionOutputs],
+        : previewComposition.dataFields.filter((field) => !functionOutputs.has(field.id)),
+    [behaviorActive, behavior.dataFields, previewComposition.dataFields, functionOutputs],
   );
   const previewDefaults = useMemo(
     () =>
@@ -240,10 +254,13 @@ export function SingleTemplatePreviewExportPanel() {
               behavior.data[field.key] ?? field.defaultValue,
             ]),
           )
-        : testValues,
-    [behaviorActive, previewFields, behavior.data, testValues],
+        : sharedLiveEnabled
+          ? Object.fromEntries(previewFields.map((field) => [field.key, field.defaultValue]))
+          : testValues,
+    [behaviorActive, previewFields, behavior.data, sharedLiveEnabled, testValues],
   );
   const pluginPolicyRevision = useRendererPluginSettingsStore((state) => state.revision);
+  const installedPlugins = useRendererPluginSettingsStore((state) => state.installed);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -279,12 +296,34 @@ export function SingleTemplatePreviewExportPanel() {
     }
   };
   const containerRef = useRef<HTMLDivElement>(null);
+  const sharedContainerRef = useRef<HTMLDivElement>(null);
   const graphicRef = useRef<RetainedPreviewGraphic | null>(null);
+  const loadedNativeGraphic = useRef<RetainedPreviewGraphic | null>(null);
+  const startedNativeGraphic = useRef<RetainedPreviewGraphic | null>(null);
   const pendingTickerDescriptor = useRef<{
     graphic: RetainedPreviewGraphic;
     descriptor: CompiledGraphicDescriptor;
   } | null>(null);
   const presentationSuspended = usePreviewPresentationSuspended(viewportRef, isFullscreen);
+  const sharedLive = useSharedLivePreview(
+    mountedSharedPublication,
+    sharedContainerRef,
+    presentationSuspended || !sharedLiveEnabled,
+    ownerDocument,
+  );
+  const { send: sendSharedCommand } = sharedLive;
+  const sharedError = sharedLiveEnabled ? sharedPreparationError || sharedLive.error : '';
+  const livePublicationId =
+    mountedSharedPublication === sharedLive.publicationId ? mountedSharedPublication : null;
+  useEffect(() => {
+    if (livePublicationId) setSharedPlayoutLiveSnapshot(livePublicationId, sharedLive.snapshot);
+  }, [livePublicationId, sharedLive.snapshot]);
+  useEffect(
+    () => () => {
+      if (livePublicationId) setSharedPlayoutLiveSnapshot(livePublicationId, null);
+    },
+    [livePublicationId],
+  );
   const presentationSuspendedRef = useRef(presentationSuspended);
   // A layout effect, so a tab being shown resumes before its first paint.
   useLayoutEffect(() => {
@@ -308,19 +347,53 @@ export function SingleTemplatePreviewExportPanel() {
     <FrameCueLog entries={frameCueEntries} onClear={() => setFrameCueEntries([])} />
   );
   const [nativeCurrentStep, setCurrentStep] = useState<number | undefined>();
-  const [renderType, setRenderType] = useState<RenderType>('realtime');
   const [nativePreviewLoaded, setIsPreviewLoaded] = useState(false);
   const currentStep = syncEditorPreview
     ? undefined
-    : behaviorActive
-      ? behavior.currentStep
-      : nativeCurrentStep;
+    : sharedLiveEnabled
+      ? sharedLive.currentStep
+      : behaviorActive
+        ? behavior.currentStep
+        : nativeCurrentStep;
   const isPreviewLoaded = syncEditorPreview
     ? Boolean(matchingEditorSource)
-    : behaviorActive
-      ? Boolean(behavior.snapshot?.loaded && !behavior.loading)
-      : nativePreviewLoaded;
-  const canControlPreview = isPreviewLoaded && (!behaviorActive || !behavior.busy);
+    : sharedLiveEnabled
+      ? sharedLive.ready
+      : behaviorActive
+        ? Boolean(behavior.snapshot?.loaded && !behavior.loading)
+        : nativePreviewLoaded;
+  const canControlPreview =
+    isPreviewLoaded &&
+    (!behaviorActive || !behavior.busy) &&
+    (!sharedLiveEnabled || Boolean(livePublicationId));
+  const selectedSharedSlot =
+    livePublicationId && sharedDefinition
+      ? Object.values(sharedLive.snapshot?.slots ?? {}).find(
+          (slot) =>
+            !(slot.transition && !slot.incoming) &&
+            (slot.incoming ?? slot.current)?.templateId === activeTemplateId,
+        )
+      : undefined;
+  const selectedSharedGraphic = selectedSharedSlot
+    ? (selectedSharedSlot.incoming ?? selectedSharedSlot.current)
+    : undefined;
+  const selectedSharedOnAir = Boolean(selectedSharedGraphic);
+  const selectedSharedState = sharedDefinition?.states.find((state) =>
+    selectedSharedGraphic
+      ? state.id === selectedSharedGraphic.stateId
+      : state.templateId === activeTemplateId,
+  );
+  const [sharedEdits, setSharedEdits] = useState<{
+    publicationId: typeof sharedLive.publicationId;
+    templateId: string | null;
+    values: Record<string, TestValue>;
+  } | null>(null);
+  const activeSharedEdits =
+    livePublicationId &&
+    sharedEdits?.publicationId === livePublicationId &&
+    sharedEdits.templateId === activeTemplateId
+      ? sharedEdits
+      : null;
   const dataSessionKey = JSON.stringify([
     activeTemplateId,
     project.id,
@@ -334,16 +407,65 @@ export function SingleTemplatePreviewExportPanel() {
     dataSessionKey,
     previewFields,
     previewDefaults,
-    composition,
+    previewComposition,
   );
   // Reset synchronously so the new graphic's initial load cannot receive the old template's data.
   if (resolvedDataSession !== dataSession) setDataSession(resolvedDataSession);
-  const dataForm = syncEditorPreview
-    ? resolvePreviewDataFormSession(null, dataSessionKey, previewFields, testValues, composition)
-        .values
-    : resolvedDataSession.values;
+  // The live receiver and the publisher can update in either order during a document switch.
+  const acceptedSharedData = livePublicationId
+    ? sharedSet
+      ? selectedSharedGraphic?.data
+      : sharedLive.data
+    : undefined;
+  const dataForm = useMemo(
+    () =>
+      sharedLiveEnabled
+        ? ({ ...previewDefaults, ...acceptedSharedData, ...activeSharedEdits?.values } as Record<
+            string,
+            TestValue
+          >)
+        : syncEditorPreview
+          ? resolvePreviewDataFormSession(
+              null,
+              dataSessionKey,
+              previewFields,
+              testValues,
+              composition,
+            ).values
+          : resolvedDataSession.values,
+    [
+      sharedLiveEnabled,
+      previewDefaults,
+      acceptedSharedData,
+      activeSharedEdits,
+      syncEditorPreview,
+      dataSessionKey,
+      previewFields,
+      testValues,
+      composition,
+      resolvedDataSession.values,
+    ],
+  );
   const updateDataField = useCallback(
     (key: string, value: TestValue) => {
+      if (sharedLiveEnabled) {
+        const publicationId = livePublicationId;
+        if (!publicationId) return;
+        if (sharedSet && sharedDefinition && selectedSharedState)
+          stageSharedPreviewSlotField(sharedSet, sharedDefinition, selectedSharedState, key, value);
+        setSharedEdits((previous) => ({
+          publicationId,
+          templateId: activeTemplateId,
+          values: {
+            ...(previous?.publicationId === publicationId &&
+            previous.templateId === activeTemplateId
+              ? previous.values
+              : undefined),
+            [key]: value,
+          },
+        }));
+        return;
+      }
       if (syncEditorPreview) {
         const field = composition.dataFields.find((candidate) => candidate.key === key);
         if (field)
@@ -363,45 +485,21 @@ export function SingleTemplatePreviewExportPanel() {
         return { ...current, values: { ...current.values, [key]: value } };
       });
     },
-    [syncEditorPreview, composition, dataSessionKey, previewFields, previewDefaults],
+    [
+      sharedLiveEnabled,
+      livePublicationId,
+      sharedSet,
+      sharedDefinition,
+      selectedSharedState,
+      activeTemplateId,
+      syncEditorPreview,
+      composition,
+      dataSessionKey,
+      previewFields,
+      previewDefaults,
+    ],
   );
   const [exportStatus, setExportStatus] = useState('');
-  const [exportAction, setExportAction] = useState<'export' | 'save' | null>(null);
-  const isExporting = exportAction !== null;
-  const certifiedSave = useSyncExternalStore(
-    subscribeCertifiedCoordinatedSave,
-    getCertifiedCoordinatedSaveSnapshot,
-    () => null,
-  );
-  const storedExportDefaults = useWorkspaceStore((state) => state.editorPreferences.exportDefaults);
-  const { scope: defaultExportScope, format: defaultExportFormat } =
-    normalizeStudioExportDefaults(storedExportDefaults);
-  const [exportScope, setExportScope] = useState(defaultExportScope);
-  const [preferredExportFormat, setPreferredExportFormat] = useState(defaultExportFormat);
-  const lastExportDefaults = useRef({
-    defaultExportScope,
-    defaultExportFormat,
-    exportRevealRequest,
-  });
-  useEffect(() => {
-    const previous = lastExportDefaults.current;
-    if (
-      previous.defaultExportScope === defaultExportScope &&
-      previous.defaultExportFormat === defaultExportFormat &&
-      (exportRevealRequest === undefined || previous.exportRevealRequest === exportRevealRequest)
-    ) {
-      return;
-    }
-    lastExportDefaults.current = { defaultExportScope, defaultExportFormat, exportRevealRequest };
-    setExportScope(defaultExportScope);
-    setPreferredExportFormat(defaultExportFormat);
-    setExportStatus('');
-  }, [defaultExportScope, defaultExportFormat, exportRevealRequest]);
-  const [exportDialog, setExportDialog] = useState<{
-    project: Project;
-    format: ExportFileFormat;
-    profile: ExportProfile;
-  } | null>(null);
   const [isCheckingCompatibility, setIsCheckingCompatibility] = useState(false);
   const [compatibility, setCompatibility] = useState<OGrafCompatibilityResult | null>(null);
   const [scheduleRows, setScheduleRows] = useState<ScheduleRow[]>([]);
@@ -410,9 +508,6 @@ export function SingleTemplatePreviewExportPanel() {
     projectId: string;
     mode: ExportProfileMode;
   } | null>(null);
-  const [templateSetProfileId, setTemplateSetProfileId] = useState<ExportProfileMode | 'authored'>(
-    'authored',
-  );
   const usesMediaPaint = useMemo(
     () =>
       composition.mediaCues.length > 0 ||
@@ -422,25 +517,6 @@ export function SingleTemplatePreviewExportPanel() {
     [composition.layers, composition.mediaCues.length],
   );
   const hasCurrentTemplate = !projectSet || templateIndex >= 0;
-  const exportSet = exportScope === 'set' || !hasCurrentTemplate ? projectSet : null;
-  const independentSetExport = Boolean(exportSet && !exportSet.transitionLogic);
-  const exportFormat = independentSetExport ? 'zip' : preferredExportFormat;
-  const exportSetUsesMedia = useMemo(
-    () =>
-      Boolean(
-        exportSet?.templates.some(({ project: member }) =>
-          member.compositions.some(
-            (item) =>
-              item.mediaCues.length > 0 ||
-              item.layers.some(
-                (layer) => hasElementMediaPaint(layer.element) || layer.element.type === 'audio',
-              ),
-          ),
-        ),
-      ),
-    [exportSet],
-  );
-  const exportUsesMedia = usesMediaPaint || exportSetUsesMedia;
   const hasExternalFeed = hasEnabledExternalFeed(composition);
   const requestedTemplateProfile =
     templateProfileChoice?.projectId === project.id
@@ -449,11 +525,6 @@ export function SingleTemplatePreviewExportPanel() {
   const exportProfile = getExportProfile(
     mediaCompatibleExportProfile(usesMediaPaint, requestedTemplateProfile),
   );
-  const setExportProfile =
-    templateSetProfileId === 'authored'
-      ? undefined
-      : getExportProfile(mediaCompatibleExportProfile(exportUsesMedia, templateSetProfileId));
-  const selectedExportProfile = exportSet ? setExportProfile : exportProfile;
   const playoutWarnings = useMemo(
     () =>
       getPlayoutCompatibilityWarnings(
@@ -501,7 +572,10 @@ export function SingleTemplatePreviewExportPanel() {
 
   useEffect(() => setComparisonNaturalSize(null), [comparisonAssetId]);
 
-  const descriptor = useMemo(() => compileDescriptor(composition), [composition]);
+  const descriptor = useMemo(
+    () => compileDescriptor(resolveStudioRendererComposition(composition, installedPlugins)),
+    [composition, installedPlugins],
+  );
   const previewStepCount = behaviorActive ? 1 : descriptor.stepCount;
   const previewDescriptorRef = useRef({
     latest: descriptor,
@@ -538,12 +612,20 @@ export function SingleTemplatePreviewExportPanel() {
   }
   const previewDescriptor = previewDescriptorRef.current.mounted;
   const tickerUpdates = useTickerUpdateStatuses(
-    syncEditorPreview ? (matchingEditorSource?.root ?? null) : viewportRef,
-    behaviorActive ? behavior.requestId : previewDescriptor,
+    syncEditorPreview
+      ? (matchingEditorSource?.root ?? null)
+      : sharedLiveEnabled
+        ? sharedContainerRef
+        : containerRef,
+    sharedLiveEnabled
+      ? sharedLive.graphic
+      : behaviorActive
+        ? behavior.requestId
+        : previewDescriptor,
   );
   const previewData = useMemo(
-    () => resolvePreviewDataRecord({ ...composition, dataFields: previewFields }, dataForm),
-    [composition, previewFields, dataForm],
+    () => resolvePreviewDataRecord({ ...previewComposition, dataFields: previewFields }, dataForm),
+    [previewComposition, previewFields, dataForm],
   );
   const latestPreviewDataRef = useRef(previewData);
   const lastAttemptedDataSignatureRef = useRef<string | null>(null);
@@ -575,6 +657,77 @@ export function SingleTemplatePreviewExportPanel() {
     );
   }, []);
 
+  const callShared = useCallback(
+    async (method: string, command: Parameters<typeof sendSharedCommand>[0]) => {
+      try {
+        setFullscreenError('');
+        const result = await sendSharedCommand(command);
+        appendLog(method, command, result);
+        return result;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setFullscreenError(message);
+        appendLog(method, command, { statusCode: 550, statusMessage: message });
+        return { statusCode: 550, statusMessage: message };
+      }
+    },
+    [appendLog, sendSharedCommand],
+  );
+
+  const sendSharedData = useCallback(
+    (values: Record<string, TestValue>) => {
+      if (!sharedSet) return callShared('updateAction', { kind: 'update', data: values });
+      if (!selectedSharedOnAir || !selectedSharedState) return;
+      return callShared('updateAction', {
+        kind: 'action',
+        actionId: 'transition.patch',
+        payload: {
+          slotId: selectedSharedState.slotId,
+          stateId: selectedSharedState.id,
+          data: values,
+        },
+      });
+    },
+    [callShared, selectedSharedOnAir, selectedSharedState, sharedSet],
+  );
+
+  useEffect(() => {
+    if (!sharedLiveEnabled || !sharedLive.ready || !activeSharedEdits) return;
+    if (sharedSet && !selectedSharedOnAir) return;
+    const pending = activeSharedEdits;
+    const timer = window.setTimeout(() => {
+      void sendSharedData(pending.values)?.then((result) => {
+        if (successful(result) && sharedSet && sharedDefinition && selectedSharedState)
+          acknowledgePreviewSlotFields(
+            sharedSlotDataKey(sharedSet, sharedDefinition, selectedSharedState),
+            pending.values,
+          );
+        setSharedEdits((edits) => {
+          if (
+            edits?.publicationId !== pending.publicationId ||
+            edits.templateId !== pending.templateId
+          )
+            return edits;
+          const remaining = Object.fromEntries(
+            Object.entries(edits.values).filter(([key, value]) => value !== pending.values[key]),
+          );
+          return Object.keys(remaining).length ? { ...edits, values: remaining } : null;
+        });
+      });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    sharedLiveEnabled,
+    sharedLive.ready,
+    activeSharedEdits,
+    sendSharedData,
+    sharedSet,
+    sharedDefinition,
+    selectedSharedState,
+    selectedSharedOnAir,
+    window,
+  ]);
+
   const call = useCallback(
     async <T,>(
       method: string,
@@ -585,6 +738,7 @@ export function SingleTemplatePreviewExportPanel() {
       if (!graphic) return;
       const transport = method === 'playAction' || method === 'stopAction';
       const calls = transportCallsRef.current;
+      if (transport) startedNativeGraphic.current = graphic;
       if (transport) calls.set(graphic, (calls.get(graphic) ?? 0) + 1);
       try {
         const result = await fn(graphic);
@@ -617,7 +771,7 @@ export function SingleTemplatePreviewExportPanel() {
   }, [descriptor]);
 
   useLayoutEffect(() => {
-    const stage = containerRef.current;
+    const stage = sharedLiveEnabled ? sharedContainerRef.current : containerRef.current;
     if (!stage) return;
     const record = (event: Event) => {
       const detail = (event as CustomEvent<StudioFrameCueDetail>).detail;
@@ -627,7 +781,7 @@ export function SingleTemplatePreviewExportPanel() {
     };
     stage.addEventListener('ograf-studio-cue', record);
     return () => stage.removeEventListener('ograf-studio-cue', record);
-  }, [ownerDocument]);
+  }, [ownerDocument, sharedLiveEnabled]);
 
   useLayoutEffect(() => {
     if (behaviorActive && containerRef.current)
@@ -635,7 +789,7 @@ export function SingleTemplatePreviewExportPanel() {
   }, [behaviorActive, ownerDocument]);
 
   useEffect(() => {
-    const container = containerRef.current;
+    const container = sharedLiveEnabled ? sharedContainerRef.current : containerRef.current;
     if (!container) return;
     const failed = (event: Event) => {
       const message = (event as CustomEvent<{ message?: string }>).detail?.message;
@@ -643,7 +797,7 @@ export function SingleTemplatePreviewExportPanel() {
     };
     container.addEventListener('ograf-function-error', failed);
     return () => container.removeEventListener('ograf-function-error', failed);
-  }, [ownerDocument]);
+  }, [ownerDocument, sharedLiveEnabled]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -710,7 +864,7 @@ export function SingleTemplatePreviewExportPanel() {
   // the instance keeps its current Step, content clock and GPU resources while a control moves.
   // Source, bindings, backing and other structural authoring edits still create a fresh preview.
   useEffect(() => {
-    if (syncEditorPreview) return;
+    if (syncEditorPreview || sharedLiveEnabled) return;
     if (behaviorActive) {
       setIsPreviewLoaded(false);
       setLog([]);
@@ -803,7 +957,10 @@ export function SingleTemplatePreviewExportPanel() {
             });
           }
         }
-        if (graphicRef.current === el) setIsPreviewLoaded(true);
+        if (graphicRef.current === el) {
+          loadedNativeGraphic.current = el;
+          setIsPreviewLoaded(true);
+        }
       })
       .catch((error) => {
         if (graphicRef.current !== el) return;
@@ -815,11 +972,14 @@ export function SingleTemplatePreviewExportPanel() {
 
     return () => {
       if (graphicRef.current === el) graphicRef.current = null;
+      if (loadedNativeGraphic.current === el) loadedNativeGraphic.current = null;
+      if (startedNativeGraphic.current === el) startedNativeGraphic.current = null;
       void el.dispose({});
       el.remove();
     };
   }, [
     syncEditorPreview,
+    sharedLiveEnabled,
     behaviorActive,
     needsRulePlayoutPreview,
     activeTemplateId,
@@ -835,11 +995,46 @@ export function SingleTemplatePreviewExportPanel() {
   ]);
 
   useEffect(() => {
+    const graphic = graphicRef.current;
+    if (
+      !sharedLinks ||
+      sharedLiveEnabled ||
+      syncEditorPreview ||
+      behaviorActive ||
+      renderType !== 'realtime' ||
+      !isFullscreen ||
+      !localPreviewHasContent ||
+      !nativePreviewLoaded ||
+      !graphic ||
+      loadedNativeGraphic.current !== graphic ||
+      startedNativeGraphic.current === graphic
+    )
+      return;
+    // Match Shared Live's initial on-air frame without issuing any LAN commands.
+    const params = { goto: 0, skipAnimation: true };
+    void call('playAction', params, async (current) => {
+      const result = await current.playAction(params);
+      if (graphicRef.current === current && successful(result)) setCurrentStep(result.currentStep);
+      return result;
+    });
+  }, [
+    sharedLinks,
+    sharedLiveEnabled,
+    syncEditorPreview,
+    behaviorActive,
+    renderType,
+    isFullscreen,
+    localPreviewHasContent,
+    nativePreviewLoaded,
+    call,
+  ]);
+
+  useEffect(() => {
     setCompatibility(null);
   }, [project, composition, exportProfile]);
 
   useEffect(() => {
-    if (syncEditorPreview) return;
+    if (syncEditorPreview || sharedLiveEnabled) return;
     if (rundownPlayingRef.current) return;
     if (!canControlPreview) return;
     if (!behaviorActive && needsRulePlayoutPreview) return;
@@ -865,6 +1060,7 @@ export function SingleTemplatePreviewExportPanel() {
     return () => window.clearTimeout(timeout);
   }, [
     syncEditorPreview,
+    sharedLiveEnabled,
     call,
     canControlPreview,
     behaviorActive,
@@ -880,6 +1076,10 @@ export function SingleTemplatePreviewExportPanel() {
         const timeline = useTimelineStore.getState();
         if (timeline.isPlaying) timeline.controller?.pause();
         else timeline.controller?.play();
+        return;
+      }
+      if (sharedLiveEnabled) {
+        if (canControlPreview) void callShared('playAction', { kind: 'play', ...params });
         return;
       }
       if (behaviorActive) {
@@ -906,6 +1106,8 @@ export function SingleTemplatePreviewExportPanel() {
     },
     [
       syncEditorPreview,
+      sharedLiveEnabled,
+      callShared,
       behaviorActive,
       needsRulePlayoutPreview,
       canControlPreview,
@@ -925,7 +1127,7 @@ export function SingleTemplatePreviewExportPanel() {
       }
       const graphic = graphicRef.current;
       if (
-        (!behaviorActive && !graphic && !needsRulePlayoutPreview) ||
+        (!sharedLiveEnabled && !behaviorActive && !graphic && !needsRulePlayoutPreview) ||
         !canControlPreview ||
         arrowLandingRef.current ||
         (graphic && transportCallsRef.current.has(graphic))
@@ -952,6 +1154,7 @@ export function SingleTemplatePreviewExportPanel() {
       try {
         setFullscreenError('');
         if (!activateAdjacentProjectSetTemplate(delta)) arrowLandingRef.current = null;
+        if (sharedLiveEnabled) arrowLandingRef.current = null;
       } catch (cause) {
         arrowLandingRef.current = null;
         setFullscreenError(cause instanceof Error ? cause.message : String(cause));
@@ -959,6 +1162,7 @@ export function SingleTemplatePreviewExportPanel() {
     },
     [
       syncEditorPreview,
+      sharedLiveEnabled,
       behaviorActive,
       needsRulePlayoutPreview,
       currentStep,
@@ -981,13 +1185,13 @@ export function SingleTemplatePreviewExportPanel() {
     }
     try {
       await enterPreviewFullscreen(viewport);
-      if (!syncEditorPreview && !behaviorActive && needsRulePlayoutPreview)
+      if (!sharedLiveEnabled && !syncEditorPreview && !behaviorActive && needsRulePlayoutPreview)
         await requestRulePlayoutPreview({ autoplay: false, data: latestPreviewDataRef.current });
     } catch (error: unknown) {
       setFullscreenError(error instanceof Error ? error.message : 'Unable to enter fullscreen.');
       throw error;
     }
-  }, [syncEditorPreview, behaviorActive, needsRulePlayoutPreview]);
+  }, [sharedLiveEnabled, syncEditorPreview, behaviorActive, needsRulePlayoutPreview]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
@@ -1061,8 +1265,11 @@ export function SingleTemplatePreviewExportPanel() {
         onArrow: handleArrowNavigation,
         onKeyboard: (event) =>
           !syncEditorPreview &&
-          dispatchPreviewKeyboardInput(containerRef.current, event, (cause) =>
-            setFullscreenError(cause instanceof Error ? cause.message : String(cause)),
+          dispatchPreviewKeyboardInput(
+            containerRef.current,
+            event,
+            (cause) => setFullscreenError(cause instanceof Error ? cause.message : String(cause)),
+            sharedLiveEnabled ? sharedLive.graphic : null,
           ),
       },
     );
@@ -1073,11 +1280,17 @@ export function SingleTemplatePreviewExportPanel() {
     canControlPreview,
     toggleFullscreenData,
     syncEditorPreview,
+    sharedLiveEnabled,
+    sharedLive.graphic,
   ]);
 
   const handleStop = () => {
     if (syncEditorPreview) {
       useTimelineStore.getState().controller?.stop();
+      return;
+    }
+    if (sharedLiveEnabled) {
+      if (canControlPreview) void callShared('stopAction', { kind: 'stop' });
       return;
     }
     if (behaviorActive) {
@@ -1092,11 +1305,30 @@ export function SingleTemplatePreviewExportPanel() {
   };
 
   const handleCustomAction = (actionId: string) => {
+    if (sharedLiveEnabled) {
+      if (!canControlPreview) return;
+      if (!sharedSet) void callShared('customAction', { kind: 'action', actionId });
+      else if (selectedSharedGraphic && selectedSharedState) {
+        void callShared('customAction', {
+          kind: 'action',
+          actionId: 'template.action',
+          payload: { slotId: selectedSharedState.slotId, actionId },
+        });
+      }
+      return;
+    }
     const params = { id: actionId, payload: {} };
     void call('customAction', params, (g) => g.customAction(params));
   };
 
   const updateDataBatch = (data: Record<string, TestValue>) => {
+    if (sharedLiveEnabled) {
+      if (canControlPreview) {
+        if (!sharedSet || selectedSharedGraphic) void sendSharedData(data);
+        else for (const [key, value] of Object.entries(data)) updateDataField(key, value);
+      }
+      return;
+    }
     if (syncEditorPreview) {
       useTestDataStore
         .getState()
@@ -1151,6 +1383,68 @@ export function SingleTemplatePreviewExportPanel() {
     if (syncEditorPreview)
       throw new Error('Turn off editor sync to play a rundown with transitions.');
     if (rundownPlayingRef.current) throw new Error('A rundown is already playing.');
+    const check = (result: unknown) => {
+      if (!successful(result)) throw new Error(`Preview command failed: ${JSON.stringify(result)}`);
+    };
+    if (sharedLiveEnabled) {
+      const state = selectedSharedState;
+      if (sharedSet && !state) throw new Error('Assign this template to a playout lane first.');
+      const target = state && { slotId: state.slotId, stateId: state.id };
+      let firstRow: Record<string, TestValue> = {};
+      const update = async (data: Record<string, TestValue>) => {
+        check(
+          await callShared(
+            'updateAction',
+            target
+              ? { kind: 'action', actionId: 'transition.patch', payload: { ...target, data } }
+              : { kind: 'update', data },
+          ),
+        );
+      };
+      rundownPlayingRef.current = true;
+      try {
+        await playRundown(
+          rows,
+          {
+            prepare: async (data) => {
+              if (target) firstRow = data;
+              else await update(data);
+            },
+            take: async () =>
+              check(
+                await callShared(
+                  'playAction',
+                  target
+                    ? {
+                        kind: 'action',
+                        actionId: 'transition.take',
+                        payload: { ...target, data: firstRow },
+                      }
+                    : { kind: 'play', goto: 0 },
+                ),
+              ),
+            update,
+            out: async () =>
+              check(
+                await callShared(
+                  'stopAction',
+                  target
+                    ? {
+                        kind: 'action',
+                        actionId: 'transition.out',
+                        payload: { slotId: target.slotId },
+                      }
+                    : { kind: 'stop' },
+                ),
+              ),
+          },
+          options,
+        );
+      } finally {
+        rundownPlayingRef.current = false;
+      }
+      return;
+    }
     if (behaviorActive && behavior.sourceTemplateId !== activeTemplateId)
       throw new Error('Select this template in Preview & Export before playing its rundown.');
     const graphic = graphicRef.current;
@@ -1160,9 +1454,6 @@ export function SingleTemplatePreviewExportPanel() {
       coordinatedId !== null && useBehaviorPreviewStore.getState().requestId === coordinatedId;
     if (!coordinated && (!graphic || !canControlPreview))
       throw new Error('Open Preview & Export and wait for the graphic to load.');
-    const check = (result: unknown) => {
-      if (!successful(result)) throw new Error(`Preview command failed: ${JSON.stringify(result)}`);
-    };
     const publish = (data: Record<string, TestValue>) => {
       const normalized = resolvePreviewDataRecord(
         { ...composition, dataFields: previewFields },
@@ -1231,6 +1522,14 @@ export function SingleTemplatePreviewExportPanel() {
   };
 
   const playoutControls: PlayoutControlsSession = {
+    viewerSync: sharedLiveEnabled
+      ? {
+          checked: sharedLive.syncViewers,
+          disabled: sharedLive.syncVersion < 0 || sharedLive.syncPending || sharedLive.loading,
+          error: sharedLive.syncError,
+          onChange: sharedLive.setSyncViewers,
+        }
+      : undefined,
     tickerUpdates,
     editorSynchronized: syncEditorPreview,
     templateName: projectSet?.templates[templateIndex]?.name ?? project.name,
@@ -1240,7 +1539,7 @@ export function SingleTemplatePreviewExportPanel() {
     stepCount: previewStepCount,
     ready: canControlPreview,
     loading: !isPreviewLoaded,
-    error: fullscreenError || (behaviorActive ? (behavior.error ?? '') : ''),
+    error: fullscreenError || sharedError || (behaviorActive ? (behavior.error ?? '') : ''),
     behaviorActive,
     behaviorLabel: behavior.label ?? '',
     projectSet,
@@ -1253,6 +1552,18 @@ export function SingleTemplatePreviewExportPanel() {
     fields: previewFields,
     values: dataForm,
     customActions: syncEditorPreview ? [] : descriptor.customActions,
+    sharedTransition:
+      sharedSet && livePublicationId
+        ? {
+            source: sharedSet,
+            snapshot: sharedLive.snapshot,
+            manifest: sharedLive.manifest,
+            ready: canControlPreview,
+            error: sharedError,
+            sendAction: (actionId, payload) =>
+              callShared('customAction', { kind: 'action', actionId, payload }),
+          }
+        : undefined,
     changeTemplate,
     play: handlePlayAction,
     out: handleStop,
@@ -1315,90 +1626,6 @@ export function SingleTemplatePreviewExportPanel() {
   const handleGoToTime = () => {
     const params = { timestamp: scrubTimestamp };
     void call('goToTime', params, (g) => g.goToTime(params));
-  };
-
-  const runExport = async (exportTemplate: () => Promise<ExportZipResult>) => {
-    setExportAction('export');
-    setExportStatus('');
-    try {
-      const result = await exportTemplate();
-      setCompatibility(result.compatibility);
-      if (!result.valid) {
-        setExportStatus(`Exported with ${result.errors.length} manifest issue(s) — see below.`);
-      } else {
-        setExportStatus(exportCompletionMessage(result));
-      }
-      return result.saveResult;
-    } catch (err) {
-      setExportStatus(err instanceof Error ? err.message : 'Export failed.');
-      throw err;
-    } finally {
-      setExportAction(null);
-    }
-  };
-
-  const mainCompositionOf = (snapshot: Project) =>
-    snapshot.compositions.find((item) => item.id === snapshot.mainCompositionId)!;
-
-  const handleExport = (snapshot: Project, format: ExportFileFormat, profile: ExportProfile) =>
-    runExport(() =>
-      exportProjectAsZip(snapshot, mainCompositionOf(snapshot), profile, {
-        format,
-        ownerWindow: window,
-      }),
-    );
-
-  const beginExport = async () => {
-    if (!exportSet) {
-      setExportDialog({
-        project: structuredClone({ ...project, mainCompositionId: composition.id }),
-        format: exportFormat,
-        profile: exportProfile,
-      });
-      return;
-    }
-    setExportAction('export');
-    setExportStatus('Preparing the template set…');
-    try {
-      const result = await exportSetInStudio(exportSet, setExportProfile, {
-        format: exportFormat,
-        ownerWindow: window,
-      });
-      if (!result) {
-        setExportStatus('Export cancelled.');
-        return;
-      }
-      setExportStatus(
-        `${exportCompletionMessage(result)}${result.unreferencedTemplates?.length ? ` The coordinated export omits ${result.unreferencedTemplates.map(({ name }) => name).join(', ')}.` : ''}`,
-      );
-    } catch (err) {
-      setExportStatus(err instanceof Error ? err.message : 'Export failed.');
-    } finally {
-      setExportAction(null);
-    }
-  };
-
-  const saveCertifiedExport = async () => {
-    setExportAction('save');
-    setExportStatus('');
-    try {
-      const result = await retryCertifiedCoordinatedSave({ ownerWindow: window });
-      setExportStatus(
-        result.saveResult === 'saved'
-          ? `Saved and verified “${result.fileName}”.`
-          : `Download requested for “${result.fileName}”. Check browser downloads.`,
-      );
-    } catch (error) {
-      setExportStatus(
-        error instanceof CoordinatedExportError && error.outcome === 'user-cancelled'
-          ? 'Export save cancelled. The certified file is still ready to save.'
-          : error instanceof Error
-            ? error.message
-            : 'Could not save the certified export.',
-      );
-    } finally {
-      setExportAction(null);
-    }
   };
 
   const handleCompatibilityCheck = async () => {
@@ -1529,13 +1756,24 @@ export function SingleTemplatePreviewExportPanel() {
                   width: output.width,
                   height: output.height,
                   transform: `scale(${zoom})`,
-                  ...(composition.backgroundColor === 'transparent'
+                  ...(previewComposition.backgroundColor === 'transparent'
                     ? transparencyCheckerboardStyle(zoom)
                     : undefined),
                 }}
               >
                 {!syncEditorPreview && <PresentationBackground />}
-                <div className="preview-graphic-content" ref={containerRef} />
+                <div className="preview-graphic-content">
+                  <div
+                    className="preview-render-host"
+                    ref={containerRef}
+                    hidden={sharedLiveEnabled}
+                  />
+                  <div
+                    className="preview-render-host"
+                    ref={sharedContainerRef}
+                    hidden={!sharedLiveEnabled}
+                  />
+                </div>
                 <ProgramGuides width={output.width} height={output.height} />
               </div>
               {!syncEditorPreview && !behaviorActive && comparisonAsset && (
@@ -1592,10 +1830,10 @@ export function SingleTemplatePreviewExportPanel() {
                 </p>
               </div>
             </aside>
-            {(!isPreviewLoaded || fullscreenError || (behaviorActive && behavior.error)) && (
+            {(!isPreviewLoaded || playoutControls.error) && (
               <div className="preview-fullscreen-loading">
-                {fullscreenError || (behaviorActive && behavior.error) ? (
-                  <PreviewError message={fullscreenError || behavior.error!} />
+                {playoutControls.error ? (
+                  <PreviewError message={playoutControls.error} />
                 ) : (
                   <span role="status">
                     {log.some((entry) => entry.method === 'load' && entry.isError)
@@ -1616,6 +1854,16 @@ export function SingleTemplatePreviewExportPanel() {
 
           {fullscreenError && (
             <PreviewError message={fullscreenError} className="preview-fullscreen-error" />
+          )}
+          {sharedError && (
+            <div className="preview-controls-row">
+              <PreviewError message={sharedError} />
+              {sharedLive.error && (
+                <button type="button" onClick={sharedLive.retry}>
+                  Retry preview
+                </button>
+              )}
+            </div>
           )}
 
           <div className="preview-controls">
@@ -1705,12 +1953,21 @@ export function SingleTemplatePreviewExportPanel() {
                   </button>
                   <select
                     aria-label="Playback mode"
-                    title="Live plays like a playout server. Rendered steps through time exactly, like a video renderer."
-                    value={behaviorActive ? 'realtime' : renderType}
+                    title="Live previews the current template. Shared Live controls the published viewer session. Rendered steps through time exactly."
+                    value={
+                      behaviorActive ? 'realtime' : viewingPublishedCopy ? 'shared' : renderType
+                    }
                     disabled={behaviorActive}
-                    onChange={(e) => setRenderType(e.target.value as RenderType)}
+                    onChange={(e) => {
+                      const mode = e.target.value;
+                      setRequestedSharedPublication(
+                        mode === 'shared' ? availableSharedPublication : null,
+                      );
+                      setRenderType(mode === 'non-realtime' ? 'non-realtime' : 'realtime');
+                    }}
                   >
                     <option value="realtime">Live</option>
+                    {availableSharedPublication && <option value="shared">Shared Live</option>}
                     <option value="non-realtime" disabled={usesMediaPaint}>
                       Rendered
                     </option>
@@ -1744,6 +2001,9 @@ export function SingleTemplatePreviewExportPanel() {
                     Take Out
                   </button>
                 </div>
+                {playoutControls.viewerSync && (
+                  <SyncViewersControl session={playoutControls.viewerSync} />
+                )}
                 {frameCueLog}
 
                 {!behaviorActive && renderType === 'non-realtime' && (
@@ -1962,7 +2222,6 @@ export function SingleTemplatePreviewExportPanel() {
 
         <CollapsibleSection
           sectionId="preview.export"
-          revealRequest={paneVisible ? exportRevealRequest : undefined}
           title={
             <span className="preview-export-heading">
               <OgrafLogo section />
@@ -1972,248 +2231,104 @@ export function SingleTemplatePreviewExportPanel() {
           ariaLabel="Export"
           className="data-panel-section"
         >
-          {projectSet && (
-            <PropertyRow
-              help="Export the selected template or the complete open set."
-              className="preview-data-row"
-            >
-              <span>Export scope</span>
-              <select
-                value={exportSet ? 'set' : 'template'}
-                disabled={isExporting || isCheckingCompatibility}
-                onChange={(event) => {
-                  setExportScope(event.target.value as 'template' | 'set');
-                  setExportStatus('');
-                }}
-              >
-                <option value="template" disabled={!hasCurrentTemplate}>
-                  Current template
-                </option>
-                <option value="set">Template set</option>
-              </select>
-            </PropertyRow>
-          )}
-          <PropertyRow
-            help="Choose an OGraf ZIP package, a self-contained HTML preview, or both as separate files."
-            className="preview-data-row"
-          >
-            <span>Export format</span>
-            <select
-              value={exportFormat}
-              disabled={isExporting || isCheckingCompatibility}
-              onChange={(event) => {
-                setPreferredExportFormat(event.target.value as ExportFileFormat);
-                setExportStatus('');
-              }}
-            >
-              <option value="zip">OGraf ZIP</option>
-              <option value="html" disabled={independentSetExport}>
-                Standalone HTML
-              </option>
-              <option value="both" disabled={independentSetExport}>
-                Both files
-              </option>
-            </select>
-          </PropertyRow>
-          {independentSetExport ? (
-            <p className="panel-placeholder">
-              This set exports one OGraf package per template in a single .ograf-set.zip archive.
-              {hasCurrentTemplate
-                ? ' Choose Current template to export a standalone HTML file.'
-                : ''}
-            </p>
-          ) : (
-            <p className="panel-placeholder">
-              {exportSet
-                ? 'This set exports as one coordinated graphic with Transition Logic. '
-                : ''}
-              {exportFormat === 'html'
-                ? 'Open the self-contained HTML file directly in a browser.'
-                : exportFormat === 'both'
-                  ? 'Save the OGraf ZIP and the browser-ready HTML as separate files.'
-                  : 'Use the OGraf ZIP with compatible playout systems.'}
-            </p>
-          )}
-          <PropertyRow
-            help={
-              "Choose the playback modes advertised by the exported package: real-time, non-real-time or both. This output-only choice does not change the editable project's flags."
-            }
-            className="preview-data-row"
-          >
-            <span>Export profile</span>
-            <select
-              value={selectedExportProfile?.id ?? 'authored'}
-              disabled={isExporting || isCheckingCompatibility}
-              onChange={(event) => {
-                if (exportSet)
-                  setTemplateSetProfileId(event.target.value as ExportProfileMode | 'authored');
-                else
-                  setTemplateProfileChoice({
-                    projectId: project.id,
-                    mode: event.target.value as ExportProfileMode,
-                  });
-              }}
-            >
-              {exportSet && <option value="authored">As authored</option>}
-              {BUILT_IN_EXPORT_PROFILES.map((profile) => (
-                <option
-                  key={profile.id}
-                  value={profile.id}
-                  disabled={exportUsesMedia && profile.mode !== 'realtime'}
-                >
-                  {profile.name}
-                </option>
-              ))}
-            </select>
-          </PropertyRow>
-          <p className="panel-placeholder">
-            {selectedExportProfile
-              ? `The ${selectedExportProfile.name} profile applies to the exported files.`
-              : 'The export uses the authored render modes.'}
-            {exportUsesMedia ? ' Media and audio require real-time output.' : ''}
-            {!exportSet && hasExternalFeed && project.supportsRealTime && !usesMediaPaint
-              ? ' Real-time playout is recommended for live data. Dual-mode also certifies offline rendering.'
-              : ''}
-          </p>
-          {!exportSet && playoutWarnings.length > 0 ? (
-            <aside
-              className="preview-playout-warnings"
-              aria-label="Playout compatibility warnings"
-              role="status"
-            >
-              <strong>⚠ Playout compatibility</strong>
-              <ul>
-                {playoutWarnings.map((warning) => (
-                  <li key={warning.id}>{warning.message}</li>
-                ))}
-              </ul>
-            </aside>
-          ) : null}
-          {!exportSet && (
-            <p className={`preview-validation${validation.valid ? '' : ' invalid'}`}>
-              {validation.valid
-                ? '✓ Manifest schema precheck passed.'
-                : `✕ ${validation.errors.length} manifest issue(s):`}
-            </p>
-          )}
-          {!exportSet && !validation.valid && (
-            <ul className="preview-validation-errors">
-              {validation.errors.map((err) => (
-                <li key={err}>{err}</li>
-              ))}
-            </ul>
-          )}
-          {exportSet ? (
-            <p className="panel-placeholder">
-              Studio runs compatibility checks before saving the set export.
-            </p>
-          ) : (
-            <p className={`preview-validation${compatibility?.valid ? '' : ' invalid'}`}>
-              {compatibility?.valid
-                ? `✓ OGraf v1 certified for ${exportProfile.name}: package, module API, and declared lifecycle tests passed.`
-                : compatibility
-                  ? '✕ OGraf compatibility certification failed.'
-                  : 'Not yet certified. Certification always runs again immediately before saving.'}
-            </p>
-          )}
-          {!exportSet && compatibility && (
-            <ul className="preview-validation-errors">
-              {compatibility.checks.map((check) => (
-                <li
-                  key={check.id}
-                  className={check.valid ? 'preview-validation-check-valid' : undefined}
-                >
-                  {check.valid ? '✓' : '✕'} {check.label}
-                  {!check.valid && check.errors.length > 0 ? ` — ${check.errors.join(' ')}` : ''}
-                </li>
-              ))}
-            </ul>
-          )}
           <div className="preview-controls-row">
-            {!exportSet && (
-              <button
-                type="button"
-                onClick={handleCompatibilityCheck}
-                disabled={isCheckingCompatibility || isExporting}
-              >
-                {isCheckingCompatibility ? 'Testing…' : 'Run compatibility test'}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void beginExport()}
-              disabled={isExporting || isCheckingCompatibility || exportSet?.templates.length === 0}
-            >
-              {exportAction === 'export'
-                ? 'Testing & exporting…'
-                : `${exportActionLabel(exportFormat)}…`}
+            <button type="button" onClick={(event) => requestStudioExport(event.currentTarget)}>
+              Export OGraf…
             </button>
-            {certifiedSave && (
-              <button
-                type="button"
-                onClick={() => void saveCertifiedExport()}
-                disabled={isExporting || isCheckingCompatibility}
-                title={`Save the certified file “${certifiedSave.fileName}” without rebuilding it.`}
-              >
-                {exportAction === 'save' ? 'Saving…' : 'Save Certified Export…'}
-              </button>
-            )}
           </div>
-          {exportStatus && (
-            <p className="preview-export-status" role="status">
-              {exportStatus}
-            </p>
+          <p className="panel-placeholder">
+            Choose the scope, files, thumbnail and destination in the Export OGraf dialog.
+          </p>
+          {hasCurrentTemplate && (
+            <>
+              <PropertyRow
+                help="Choose the playout mode for this compatibility test on the current template."
+                className="preview-data-row"
+              >
+                <span>Compatibility profile</span>
+                <select
+                  aria-label="Compatibility profile"
+                  value={exportProfile.id}
+                  disabled={isCheckingCompatibility}
+                  onChange={(event) => {
+                    setTemplateProfileChoice({
+                      projectId: project.id,
+                      mode: event.target.value as ExportProfileMode,
+                    });
+                    setExportStatus('');
+                  }}
+                >
+                  {BUILT_IN_EXPORT_PROFILES.map((profile) => (
+                    <option
+                      key={profile.id}
+                      value={profile.id}
+                      disabled={usesMediaPaint && profile.mode !== 'realtime'}
+                    >
+                      {profile.name}
+                    </option>
+                  ))}
+                </select>
+              </PropertyRow>
+              {playoutWarnings.length > 0 && (
+                <aside
+                  className="preview-playout-warnings"
+                  aria-label="Playout compatibility warnings"
+                  role="status"
+                >
+                  <strong>⚠ Playout compatibility</strong>
+                  <ul>
+                    {playoutWarnings.map((warning) => (
+                      <li key={warning.id}>{warning.message}</li>
+                    ))}
+                  </ul>
+                </aside>
+              )}
+              <p className={`preview-validation${validation.valid ? '' : ' invalid'}`}>
+                {validation.valid
+                  ? '✓ Manifest schema precheck passed.'
+                  : `✕ ${validation.errors.length} manifest issue(s):`}
+              </p>
+              {!validation.valid && (
+                <ul className="preview-validation-errors">
+                  {validation.errors.map((error) => (
+                    <li key={error}>{error}</li>
+                  ))}
+                </ul>
+              )}
+              {compatibility && (
+                <ul className="preview-validation-errors">
+                  {compatibility.checks.map((check) => (
+                    <li
+                      key={check.id}
+                      className={check.valid ? 'preview-validation-check-valid' : undefined}
+                    >
+                      {check.valid ? '✓' : '✕'} {check.label}
+                      {!check.valid && check.errors.length > 0
+                        ? ` — ${check.errors.join(' ')}`
+                        : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="preview-controls-row">
+                <button
+                  type="button"
+                  onClick={handleCompatibilityCheck}
+                  disabled={isCheckingCompatibility}
+                >
+                  {isCheckingCompatibility ? 'Testing…' : 'Run compatibility test'}
+                </button>
+              </div>
+              {exportStatus && (
+                <p className="preview-export-status" role="status">
+                  {exportStatus}
+                </p>
+              )}
+            </>
           )}
+          <SharedPlayoutLinks />
         </CollapsibleSection>
       </div>
-      {exportDialog && (
-        <TemplateSaveDialog
-          project={exportDialog.project}
-          onClose={() => setExportDialog(null)}
-          exportOptions={{
-            fileNames: [
-              ...(exportDialog.format === 'html'
-                ? []
-                : [
-                    `${exportDialog.project.name || 'untitled'}${exportDialog.profile.fileNameSuffix}.ograf.zip`,
-                  ]),
-              ...(exportDialog.format === 'zip'
-                ? []
-                : [
-                    getOfflinePreviewFileName({
-                      manifest: {
-                        ...manifest,
-                        name: `${exportDialog.project.name}${exportDialog.profile.fileNameSuffix}`,
-                      },
-                    }),
-                  ]),
-            ],
-            actionLabel: exportActionLabel(exportDialog.format),
-            save: (snapshot) => handleExport(snapshot, exportDialog.format, exportDialog.profile),
-            onUseRealTime:
-              exportDialog.profile.mode !== 'realtime' && exportDialog.project.supportsRealTime
-                ? () => {
-                    setTemplateProfileChoice({
-                      projectId: exportDialog.project.id,
-                      mode: 'realtime',
-                    });
-                    setExportDialog({ ...exportDialog, profile: getExportProfile('realtime') });
-                    setExportStatus('');
-                  }
-                : undefined,
-          }}
-          onSaved={(_mode, savedProject) => {
-            const frame = savedProject.thumbnailFrame ?? null;
-            const current = useProjectStore.getState();
-            if (
-              current.project.id === exportDialog.project.id &&
-              (current.project.thumbnailFrame ?? null) !== frame
-            )
-              current.setProjectMeta({ thumbnailFrame: frame });
-            setExportDialog(null);
-          }}
-        />
-      )}
     </Panel>
   );
 }

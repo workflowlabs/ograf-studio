@@ -38,6 +38,7 @@ import { normalizeChartAnimation } from './chartAnimation';
 import { parseChartData } from './chartData';
 import { validatePresenterDefinition } from './presenter';
 import { validateAuthoringPrompts } from './authoringPrompts';
+import { requireOutputLayer } from './outputLayer';
 import {
   initializeComponentInheritance,
   reconcileComponentInstances,
@@ -407,11 +408,11 @@ function normalizeComposition(composition: LegacyComposition): Composition {
           ...getLayerAnimatableProperties(normalizedLayer),
           ...Object.keys(legacyLayer.animationTracks ?? {}).filter(isAnimatableLayerProperty),
         ]),
-      ].filter(
-        (property) =>
-          !parseShaderAnimationProperty(property) ||
-          (legacyLayer.animationTracks?.[property]?.length ?? 0) > 0,
-      );
+      ].filter((property) => {
+        if (property === 'sourceFrame' || parseShaderAnimationProperty(property))
+          return (legacyLayer.animationTracks?.[property]?.length ?? 0) > 0;
+        return true;
+      });
       const hasAnimationTracks = trackProperties.some(
         (property) => (legacyLayer.animationTracks?.[property]?.length ?? 0) > 0,
       );
@@ -557,7 +558,8 @@ function normalizeComposition(composition: LegacyComposition): Composition {
           animationTracks: Object.fromEntries(
             Object.entries(layer.animationTracks ?? {}).filter(
               ([property, keys]) =>
-                !parseShaderAnimationProperty(property) || (keys?.length ?? 0) > 0,
+                (property !== 'sourceFrame' && !parseShaderAnimationProperty(property)) ||
+                (keys?.length ?? 0) > 0,
             ),
           ),
           bindings: layer.bindings.map((binding) => ({
@@ -636,6 +638,7 @@ export function migrateProject(project: Project | LegacyProject): Project {
   return {
     ...cloned,
     documentVersion: PROJECT_DOCUMENT_VERSION,
+    outputLayer: requireOutputLayer(cloned.outputLayer === undefined ? 0 : cloned.outputLayer),
     supportsRealTime: cloned.supportsRealTime ?? true,
     supportsNonRealTime: cloned.supportsNonRealTime ?? true,
     shaders: (cloned.shaders ?? []).map((resource) =>

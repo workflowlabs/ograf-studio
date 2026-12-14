@@ -7,6 +7,7 @@ import {
   createKeyframe,
   createLayerOfKind,
   createProject,
+  resolveOutputLayer,
   createTransition,
   defaultValueForFieldType,
   frameCueErrors,
@@ -29,6 +30,7 @@ import {
 import type { CompiledGraphicDescriptor, OGrafManifest } from '@ograf-editor/ograf-types';
 import { validateManifest, validateProject } from '@ograf-editor/validation';
 import { restoreFieldExposureDefinition } from './fieldExposure';
+import { assertSupportedStudioDocumentName } from './studioDocumentFormat';
 
 const MAX_PACKAGE_BYTES = 128 * 1024 * 1024;
 const UTF8 = new TextDecoder();
@@ -642,6 +644,7 @@ function projectFromManifest(
   return createProject({
     id: manifest.id,
     name: manifest.name,
+    outputLayer: resolveOutputLayer(manifest.v_layer),
     description: manifest.description ?? '',
     version: manifest.version ?? '0.1.0',
     author: manifest.author ? clone(manifest.author) : { name: '' },
@@ -1022,6 +1025,7 @@ function projectFromDescriptor(
   return createProject({
     id: manifest.id,
     name: manifest.name,
+    outputLayer: resolveOutputLayer(manifest.v_layer),
     description: manifest.description ?? '',
     version: manifest.version ?? '0.1.0',
     author: manifest.author ? clone(manifest.author) : { name: '' },
@@ -1082,6 +1086,7 @@ async function importEntries(entries: Map<string, Uint8Array>): Promise<OgrafImp
 
   const embedded = importEmbeddedProject(entries);
   if (embedded) {
+    embedded.outputLayer = resolveOutputLayer(manifest.v_layer);
     warnings.push(
       'The package contained editable .ogs source; it was preferred over reverse conversion.',
     );
@@ -1163,6 +1168,7 @@ export async function importOgrafData(
   fileName: string,
   data: ArrayBuffer | Uint8Array | string,
 ): Promise<OgrafImportResult> {
+  assertSupportedStudioDocumentName(fileName);
   if (/\.zip$/i.test(fileName)) {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
     return importEntries(await entriesFromZip(bytes));
@@ -1178,6 +1184,7 @@ async function importSelectedFiles(files: readonly File[]): Promise<OgrafImportR
   const entries = new Map<string, Uint8Array>();
   let total = 0;
   for (const file of files) {
+    assertSupportedStudioDocumentName(file.name);
     const path = normalizePackagePath(file.webkitRelativePath || file.name);
     const bytes = new Uint8Array(await file.arrayBuffer());
     total += bytes.byteLength;
