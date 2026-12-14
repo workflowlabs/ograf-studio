@@ -176,6 +176,7 @@ function ExportDialog({ request }: { request: StudioExportRequest }) {
       subject={set?.name ?? project.name}
       preparationMessage="Preparing and certifying the export…"
       disabled={Boolean(set && !set.templates.length)}
+      piExport
       prepare={(signal, reportProgress) => {
         if (!set)
           return prepareProjectExportFiles(

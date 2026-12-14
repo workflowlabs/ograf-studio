@@ -7,6 +7,7 @@ import {
 } from '../state/studioExportDialogStore';
 import { allowExportDialogPaint } from '../state/studioSetExport';
 import { useMovableDialog } from './useMovableDialog';
+import { ExportDialogPiButton } from './ExportDialogPiButton';
 import './WorkspaceDialogs.css';
 import './ExportDialog.css';
 
@@ -55,6 +56,7 @@ export function ExportDialogWindow({
   onDelivered,
   getError,
   children,
+  piExport,
 }: {
   request: StudioExportRequest;
   title: string;
@@ -65,6 +67,8 @@ export function ExportDialogWindow({
   onDelivered?: (files: readonly ExportFile[]) => void;
   getError?: (cause: unknown) => ExportError;
   children: (state: { busy: boolean; clearError: () => void }) => ReactNode;
+  /** Pi: show "Export to PI" (only when embedded). */
+  piExport?: boolean;
 } & ExportDelivery) {
   const { owner, trigger } = request;
   const [activity, setActivity] = useState<ExportActivity | null>(null);
@@ -296,6 +300,7 @@ export function ExportDialogWindow({
                   Download instead
                 </button>
               )}
+              {piExport && <ExportDialogPiButton prepare={prepare} disabled={busy || disabled} />}
               <button
                 type="button"
                 className="workspace-primary-action"

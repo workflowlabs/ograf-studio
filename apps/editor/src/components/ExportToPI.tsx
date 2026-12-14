@@ -1,6 +1,7 @@
 import type { Composition, Project } from '@ograf-editor/scene-model';
 import { useEffect, useState } from 'react';
 import { createCertifiedProjectPackage } from '../state/exportPackage';
+import { isEmbeddedInPi, sendOgrafToPi } from '../state/piExport';
 
 export function ExportToPI({
   project,
@@ -20,40 +21,9 @@ export function ExportToPI({
     return () => window.clearTimeout(timer);
   }, [error]);
 
-  const isInsideIframe = typeof window !== 'undefined' && !!window.parent && window.parent !== window;
-
-  if (!isInsideIframe) {
+  if (!isEmbeddedInPi()) {
     return null;
   }
-
-  const sendBlobToParent = (blob: Blob, filename: string) => {
-    const targetWindow = window.parent && window.parent !== window ? window.parent : null;
-    const targetOrigin = (() => {
-      try {
-        return document.referrer ? new URL(document.referrer).origin : '*';
-      } catch {
-        return '*';
-      }
-    })();
-
-    if (!targetWindow) {
-      setError(
-        'This preview is not running inside an iframe, so there is no parent window to notify.',
-      );
-      return;
-    }
-
-    console.log('post message ', filename);
-
-    targetWindow.postMessage(
-      {
-        type: 'UPLOAD_OGRAF_TEMPLATE',
-        filename,
-        blob,
-      },
-      targetOrigin,
-    );
-  };
 
   const exportToPI = async () => {
     if (exporting) return;
@@ -61,7 +31,7 @@ export function ExportToPI({
     setError(null);
     try {
       const { blob } = await createCertifiedProjectPackage(project, composition);
-      sendBlobToParent(blob, `${project.name || 'untitled'}.ograf.zip`);
+      sendOgrafToPi(blob, `${project.name || 'untitled'}.ograf.zip`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not export certified package.');
     } finally {
